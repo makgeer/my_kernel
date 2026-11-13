@@ -1364,7 +1364,13 @@ fn syscall_handler_rust(regs: &mut SyscallRegisters) {
             // Если есть другой готовый процесс — переключаемся на него.
             // Иначе — возврат в kernel shell.
             let code = arg1;
-            crate::println!("  exit({})", code);
+            // PID в сообщении обязателен: без него строка "exit(0)"
+            // читается как завершение shell, хотя завершается
+            // пользовательский процесс (обычно init).
+            match crate::process_manager::current_pid() {
+                Some(pid) => crate::println!("  PID={} exit({})", pid, code),
+                None => crate::println!("  exit({})", code),
+            }
             regs.rax = 0;
 
             let next_idx = crate::process_manager::terminate_current();
@@ -1378,6 +1384,9 @@ fn syscall_handler_rust(regs: &mut SyscallRegisters) {
                 }
                 None => {
                     // Нет готовых процессов — возвращаемся в kernel shell.
+                    // Строка нужна, чтобы завершение пользовательского
+                    // процесса не путали с завершением самого shell.
+                    crate::println!("  -> no runnable processes, back to kernel shell");
                     switch_to_kernel_shell(regs, frame);
                 }
             }

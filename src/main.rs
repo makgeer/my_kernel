@@ -25,6 +25,7 @@ mod brush;
 mod debug;
 mod tests;
 mod fs;
+mod fonts;
 mod fs_initrd;
 mod ata;
 mod btrfs;
@@ -99,6 +100,17 @@ pub extern "C" fn _start_rust() -> ! {
                     fb.pitch as u32,
                     width as u32,
                     height as u32,
+                );
+                // Выбираем самый крупный системный шрифт, при котором
+                // сетка 80x25 целиком помещается в framebuffer.
+                // При 1024x768 это terminus_12x24 (960x600), при
+                // 1280x1024 — terminus_16x32 (1280x800).
+                video::select_font(80, 25);
+                println!(
+                    "FB font: {} cell {}x{}",
+                    video::current_font().name,
+                    video::cell_width(),
+                    video::cell_height()
                 );
                 // --- ДИАГНОСТИКА АДРЕСАЦИИ FRAMEBUFFER ---
                 // 1. Какой адрес выдал Limine: физический или виртуальный.
@@ -208,7 +220,10 @@ pub extern "C" fn _start_rust() -> ! {
     {
         // Считаем пиксели цвета текста по всему экрану: если терминал
         // действительно дорисовывает кадр, их будут десятки тысяч.
-        let (fb_w, fb_h) = (1024usize, 768usize);
+        // Размеры берём из фактического режима, а не константами:
+        // при смене разрешения (1024x768 → 1280x1024) подсчёт по
+        // захардкоженным 1024x768 охватывал бы только часть экрана.
+        let (_, fb_w, fb_h, _) = video::fb_debug_state();
         let mut text_px = 0usize;
         for i in 0..(fb_w * fb_h) {
             if video::fb_read_px(i) == 0x00AAAAAA {
@@ -223,25 +238,11 @@ pub extern "C" fn _start_rust() -> ! {
     }
     println!("Commands: help, echo, clear, reboot, hlt");
     
-    // Запускаем init.elf — первый пользовательский процесс (Ring 3).
-    // Init проверяет ФС и завершается, передавая управление shell.
-    println!("Loading /bin/init.elf...");
-    match crate::process::load_program_from_fs("/bin/init.elf") {
-        Ok(proc) => {
-            println!("Init loaded: entry=0x{:016x}", proc.entry_point);
-            crate::process::run_process(&proc);
-            // Сюда не вернёмся — run_process noreturn,
-            // возврат идёт через kernel_return_to_shell.
-        }
-        Err(e) => {
-            println!("Failed to load init.elf: {}", e);
-        }
-    }
-    
-    // Запускаем shell (читает клавиатуру через IRQ1).
-    // run_scheduler() вызывается из команды "tasks" — по одной итерации,
-    // чтобы shell оставался отзывчивым. Бесконечный цикл планировщика
-    // убран: задачи и shell живут в одном потоке кооперативно.
+    // init.elf больше НЕ запускается автоматически: это пустая заглушка
+    // (write + exit), которая ничего не проверяет, но каждый раз
+    // усложняла путь возврата в shell. Запустить вручную:
+    //   run /bin/init.elf
+    // Ядро сразу переходит к shell, и приглашение появляется сразу.
     shell::shell();
     
     loop {}

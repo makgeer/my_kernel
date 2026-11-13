@@ -132,6 +132,8 @@ impl Terminal {
     /// ядра на минуты. Теперь serial получает обычный текст, а полная ANSI-
     /// перерисовка нужна только VGA/framebuffer (они пишут в память — быстро).
     pub fn put_char(&mut self, c: char) {
+        let old_row = self.row;
+        let old_col = self.col;
         match self.ansi {
             AnsiState::Normal => match c {
                 '\u{1b}' => self.ansi = AnsiState::Esc,
@@ -174,6 +176,92 @@ impl Terminal {
             AnsiState::Csi => {
                 self.consume_csi(c);
             }
+        }
+
+        // Точечная перерисовка: экран обновляется СРАЗУ, не дожидаясь '\n'.
+        //
+        // Раньше flush() вызывался только на '\n', поэтому приглашение "> "
+        // и эхо набираемых символов оставались в буфере терминала и на
+        // экран не попадали: пользователь набирал команду «вслепую».
+        // Полная перерисовка на каждый символ (2000 ячеек) слишком дорога,
+        // поэтому перерисовываем только затронутые ячейки.
+        //
+        // Для '\n' перерисовку не делаем: write_str всё равно вызовет
+        // полный flush, и он покроет перевод строки со прокруткой.
+        if self.auto_flush && c != '\n' {
+            // Позиция курсора могла сместиться (печать, CR, backspace) —
+            // перерисовываем и старую, и новую ячейку, чтобы инверсия
+            // под курсором переехала вместе с ним.
+            self.redraw_cell(old_row, old_col);
+            if self.row != old_row || self.col != old_col {
+                self.redraw_cell(self.row, self.col);
+            }
+            self.sync_vga_cursor();
+        }
+    }
+
+    /// Перерисовывает одну ячейку экрана в VGA-буфер и framebuffer.
+    ///
+    /// Курсор НЕ инвертирует ячейку: символ остаётся видимым, а поверх
+    /// него в левом краю рисуется вертикальная черта (draw_cursor_beam).
+    /// Инверсия давала мигающий блок на пустой ячейке справа от промпта —
+    /// было не понять, где реально находится позиция вставки.
+    ///
+    /// Нужна для немедленного отображения эха и приглашения: полный
+    /// flush() на каждый символ слишком дорог (2000 ячеек).
+    fn redraw_cell(&self, r: usize, c: usize) {
+        if r >= ROWS || c >= COLS {
+            return;
+        }
+        let cell = self.cells[r][c];
+
+        // VGA text buffer (0xB8000): атрибут в старшем байте.
+        // Инверсии нет — курсор в текстовом режиме рисует сам VGA
+        // (аппаратный курсор, регистры 0x0A/0x0B).
+        const VGA_BUF: *mut u16 = 0xb8000 as *mut u16;
+        let attr = (cell.bg << 4) | (cell.fg & 0x0f);
+        let word = ((attr as u16) << 8) | cell.ch as u16;
+        unsafe {
+            *VGA_BUF.offset((r * COLS + c) as isize) = word;
+        }
+
+        // Framebuffer — только если ядро собрано с поддержкой fb.
+        #[cfg(feature = "fb")]
+        {
+            let cw = crate::video::cell_width();
+            let ch = crate::video::cell_height();
+            crate::video::draw_char_ex(
+                cell.ch as char,
+                c * cw,
+                r * ch,
+                PALETTE[cell.fg as usize % 16],
+                PALETTE[cell.bg as usize % 16],
+            );
+            // Черта курсора поверх символа — в позиции вставки.
+            if r == self.row && c == self.col {
+                crate::video::draw_cursor_beam(
+                    c * cw,
+                    r * ch,
+                    PALETTE[cell.fg as usize % 16],
+                );
+            }
+        }
+    }
+
+    /// Синхронизирует аппаратный курсор VGA с позицией терминала.
+    ///
+    /// Вызывается после точечной перерисовки: без этого курсор остаётся
+    /// там, куда его поставил последний полный flush.
+    fn sync_vga_cursor(&self) {
+        unsafe {
+            use x86_64::instructions::port::Port;
+            let pos = self.row * COLS + self.col;
+            let mut index = Port::<u8>::new(0x3D4);
+            let mut data = Port::<u8>::new(0x3D5);
+            index.write(0x0E);
+            data.write((pos >> 8) as u8);
+            index.write(0x0F);
+            data.write((pos & 0xFF) as u8);
         }
     }
 
@@ -447,7 +535,6 @@ impl Terminal {
         FLUSH_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.draw_vga();
         self.draw_fb();
-        self.advance_blink();
     }
 
     /// Включает или отключает авто-flush при '\n' в write_str.
@@ -457,9 +544,6 @@ impl Terminal {
         self.auto_flush = enabled;
     }
 }
-
-/// Счётчик мигания курсора: меняет фазу примерно каждые 5 перерисовок.
-static BLINK_COUNTER: Mutex<usize> = Mutex::new(0);
 
 /// Диагностика: сколько раз вызывались flush() и draw_fb().
 /// Нужна, чтобы отличить «отрисовка не вызывается» от «пишет не туда».
@@ -478,31 +562,17 @@ pub fn render_counters() -> (usize, usize) {
 }
 
 impl Terminal {
-    /// Инкрементит счётчик мигания курсора.
-    fn advance_blink(&self) {
-        *BLINK_COUNTER.lock() += 1;
-    }
-
-    /// Видна ли сейчас курсорная метка (с учётом мигания).
-    fn cursor_on(&self) -> bool {
-        if !self.cursor_visible {
-            return false;
-        }
-        (*BLINK_COUNTER.lock() / 5) % 2 == 0
-    }
-
     /// Рисует экран в VGA text buffer (0xB8000).
     /// Атрибут: старший ниббл — фон, младший — текст.
+    ///
+    /// Инверсии ячейки под курсором нет: в текстовом режиме курсор
+    /// рисует сам VGA (аппаратный, регистры 0x0A/0x0B), а инверсия
+    /// делала символ под ним нечитаемым.
     fn draw_vga(&mut self) {
         const VGA_BUF: *mut u16 = 0xb8000 as *mut u16;
-        let cursor_on = self.cursor_on();
         for r in 0..ROWS {
             for c in 0..COLS {
-                let mut cell = self.cells[r][c];
-                // Инвертируем ячейку под курсором, чтобы он был виден.
-                if cursor_on && r == self.row && c == self.col {
-                    core::mem::swap(&mut cell.fg, &mut cell.bg);
-                }
+                let cell = self.cells[r][c];
                 let attr = (cell.bg << 4) | (cell.fg & 0x0f);
                 let word = ((attr as u16) << 8) | cell.ch as u16;
                 unsafe {
@@ -516,18 +586,7 @@ impl Terminal {
         // угол) — это выглядит как «курсор смещён вправо вниз» от строки
         // ввода. Запись безвредна и в графическом режиме (курсор там
         // просто не отображается).
-        unsafe {
-            use x86_64::instructions::port::Port;
-            let pos = self.row * COLS + self.col;
-            let mut index = Port::<u8>::new(0x3D4);
-            let mut data = Port::<u8>::new(0x3D5);
-            // Старший байт позиции (регистр 0x0E)
-            index.write(0x0E);
-            data.write((pos >> 8) as u8);
-            // Младший байт позиции (регистр 0x0F)
-            index.write(0x0F);
-            data.write((pos & 0xFF) as u8);
-        }
+        self.sync_vga_cursor();
     }
 
     /// Рисует экран в Serial (COM1) ANSI-последовательностями:
@@ -587,27 +646,37 @@ impl Terminal {
         write_str("[?7h");
     }
 
-    /// Рисует экран на Framebuffer через шрифт 8x16 с шагом 9 px по X.
+    /// Рисует экран на Framebuffer с учётом масштаба шрифта.
+    ///
+    /// Шаг ячейки берётся из video::cell_width/cell_height: при масштабе
+    /// 2 символ занимает 16x32 пикселя, и сетка 80x25 покрывает 1280x800.
+    ///
+    /// Курсор рисуется отдельно, поверх готового кадра: вертикальная
+    /// черта в левом краю ячейки. Инверсии ячейки нет — иначе на пустой
+    /// позиции вставки получался мигающий блок, а символ под курсором
+    /// становился невидимым.
     fn draw_fb(&self) {
         FB_DRAW_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let cursor_on = self.cursor_on();
+        let cw = crate::video::cell_width();
+        let ch = crate::video::cell_height();
         for r in 0..ROWS {
             for c in 0..COLS {
-                let mut cell = self.cells[r][c];
-                if cursor_on && r == self.row && c == self.col {
-                    core::mem::swap(&mut cell.fg, &mut cell.bg);
-                }
-                let x = c * 9;
-                let y = r * 16;
+                let cell = self.cells[r][c];
                 crate::video::draw_char_ex(
                     cell.ch as char,
-                    x,
-                    y,
+                    c * cw,
+                    r * ch,
                     PALETTE[cell.fg as usize % 16],
                     PALETTE[cell.bg as usize % 16],
                 );
             }
         }
+        // Черта курсора — последним слоем, чтобы её не затёрла перерисовка.
+        crate::video::draw_cursor_beam(
+            self.col * cw,
+            self.row * ch,
+            PALETTE[self.fg as usize % 16],
+        );
     }
 }
 

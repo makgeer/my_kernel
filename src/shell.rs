@@ -267,7 +267,17 @@ pub fn read_line() -> [u8; 64] {
                     input_len -= 1;
                     input_buf[input_len] = 0;
                     pos -= 1;
-                    // Перерисовываем хвост и стираем последний символ.
+                    // Перерисовка после удаления. Курсор терминала стоит
+                    // на месте удалённого символа только после "\b",
+                    // поэтому порядок строго такой:
+                    //   1) "\b"        — встать на удаляемый символ;
+                    //   2) хвост       — сдвинутые символы затирают его;
+                    //   3) " \b"       — стереть лишний символ справа
+                    //                    и вернуть курсор на место.
+                    // Прежний код печатал " \b" БЕЗ ведущего "\b":
+                    // пробел попадал в пустую ячейку справа от курсора,
+                    // и удаляемый символ оставался на экране.
+                    crate::print!("\u{8}");
                     for i in pos..input_len {
                         crate::print!("{}", input_buf[i] as char);
                     }
@@ -366,6 +376,7 @@ pub fn shell() {
                 println!("  btrfs      - show btrfs disk status (ATA secondary)");
                 println!("  btrfs-ls [path] - list btrfs directory");
                 println!("  btrfs-cat <path> - print btrfs file contents");
+                println!("  font [name|auto] - list/select built-in system fonts");
             }
             "about" => {
                 println!("Malinka v0.1.0");
@@ -443,6 +454,61 @@ pub fn shell() {
                         None => println!("IRQ{:2}: kernel", irq),
                     }
                 }
+            }
+            "font" | "fonts" => {
+                // Системные шрифты, вкомпилированные в ядро (src/fonts/*.bin).
+                // `font` — список, `font <name>` — выбор, `font auto` —
+                // самый крупный шрифт, при котором 80x25 помещается в экран.
+                #[cfg(feature = "fb")]
+                {
+                    let arg = cmd.strip_prefix("font").unwrap_or("").trim();
+                    if arg.is_empty() || arg == "list" {
+                        let (fw, fh) = crate::video::fb_size();
+                        println!("Fonts (framebuffer {}x{}, grid 80x25):", fw, fh);
+                        for f in crate::fonts::FONTS {
+                            let fits = f.width * 80 <= fw && f.height * 25 <= fh;
+                            let cur = f.name == crate::video::current_font().name;
+                            println!(
+                                " {} {:<18} {}x{}{}",
+                                if cur { "*" } else { " " },
+                                f.name,
+                                f.width,
+                                f.height,
+                                if fits { "" } else { "  (too big)" }
+                            );
+                        }
+                    } else if arg == "auto" {
+                        crate::video::select_font(80, 25);
+                        let f = crate::video::current_font();
+                        println!("Font: {} ({}x{})", f.name, f.width, f.height);
+                        // Стираем старый кадр: при смене размера ячейки
+                        // прежние пиксели выходят за новую сетку.
+                        crate::video::clear_screen(0);
+                        crate::terminal::TERMINAL.lock().flush();
+                    } else if let Some(f) =
+                        crate::fonts::FONTS.iter().find(|f| f.name == arg)
+                    {
+                        let (fw, fh) = crate::video::fb_size();
+                        if f.width * 80 > fw || f.height * 25 > fh {
+                            println!(
+                                "Font {} ({}x{}) does not fit {}x{} screen",
+                                f.name, f.width, f.height, fw, fh
+                            );
+                        } else {
+                            crate::video::set_font_by_name(arg);
+                            let f = crate::video::current_font();
+                            println!("Font: {} ({}x{})", f.name, f.width, f.height);
+                            // Полная перерисовка: шаг ячейки изменился,
+                            // старые пиксели остались от прежнего шрифта.
+                            crate::terminal::TERMINAL.lock().flush();
+                        }
+                    } else {
+                        println!("Unknown font: {}", arg);
+                        println!("Use 'font' to list available fonts.");
+                    }
+                }
+                #[cfg(not(feature = "fb"))]
+                println!("font: framebuffer disabled (text VGA 80x25 has one font)");
             }
             "keyboardd" => {
                 // Запуск PS/2 драйвера в USER SPACE (Ring 3).

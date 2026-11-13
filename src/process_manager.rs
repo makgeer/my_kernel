@@ -1,3 +1,4 @@
+
 //! Менеджер процессов для вытесняющего планировщика (round-robin).
 //!
 //! Это НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6).
@@ -1082,6 +1083,12 @@ pub fn resume_idle_context() -> bool {
             "mov r13, rdi",
             "mov r14, r8",
             "mov r15, r9",
+            // RFLAGS ОБЯЗАТЕЛЬНО восстанавливаем: jmp не трогает флаги,
+            // а int 0x80 сбрасывает IF (шлюз IDT очищает его аппаратно).
+            // Без этого shell возвращался в wait_byte с IF=0, и `hlt`
+            // останавливал CPU навсегда — клавиатура не работала.
+            "push r11",
+            "popfq",
             "jmp r10",
             in("rax") iret.rsp,
             in("rcx") gpr.rbp,
@@ -1091,6 +1098,7 @@ pub fn resume_idle_context() -> bool {
             in("r8")  gpr.r14,
             in("r9")  gpr.r15,
             in("r10") iret.rip,
+            in("r11") iret.rflags,
             options(noreturn)
         );
     }
