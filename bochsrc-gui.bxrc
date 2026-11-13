@@ -4,7 +4,17 @@
 #   ./configure --prefix=$HOME/.local/bochs-gui --with-x11 \
 #               --enable-x86-64 --enable-cpu-level=6
 #
-# Запуск: ~/.local/bochs-gui/bin/bochs -q -f bochsrc-gui.bxrc
+# Запуск: ~/.local/bochs-gui/bin/bochs -q -unlock -f bochsrc-gui.bxrc
+#
+# Флаг -unlock ОБЯЗАТЕЛЕН после любого аварийного завершения Bochs:
+# при падении/убийстве процесса остаётся btrfs.img.lock, и следующий
+# запуск не может открыть диск. Тогда BIOS получает "IDE time out",
+# hdimage выдаёт PANIC "Identify: Sector Size of 0 is in error", а
+# X11-модуль при попытке показать PANIC-диалог падает с SIGSEGV.
+#
+# ISO должен быть собран в режиме framebuffer (./make_iso.sh без no-fb):
+# при сборке с no-fb ядро пишет только в текстовый VGA, и в окне Bochs
+# (VBE 1024x768) ничего не видно.
 #
 # Окно X11: VGA-вывод ядра + ввод с клавиатуры (PS/2).
 # COM1 пишется в файл bochs_gui_serial.log — по нему проверяются
