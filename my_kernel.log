@@ -4449,3 +4449,17 @@ shell::read_line, то есть точка возврата КОРРЕКТНА.
 Заодно убрана неиспользуемая PAGE_SIZE в process.rs. После уборки:
 ./make_iso.sh (fb) — OK, probe_ush → RESULT: OK, probe_syscall →
 RESULT: SYS OK.
+
+ПЛАН РАБОТ (записан в plan.txt, 2026-11-15):
+  A3 — терминал: poll(stdin), wait4 WNOHANG, Ctrl+C/D, cd/pwd,
+       пагинация, /etc/motd;
+  A4 — pipe/dup2 и конвейеры в ush;
+  B  — FS-сервер в ring 3: протокол, маршрутизация в ядре, перенос
+       btrfs+ATA в fsd.elf, стресс и живучесть;
+  C  — video-сервер: консоль, окна, ввод, терминал как клиент;
+  D  — XFSE: спецификация, mkfs/fsck, драйвер в fsd;
+  E  — POSIX для X11: fork/execve, pipe/dup2/poll, сигналы,
+       mmap файлов, AF_UNIX/termios, X11-сервер и клиент.
+  Ближайшая сессия — A3.
+  Устаревшая строка README про user_mode_entry заменена на актуальное
+  описание (CR3 переключает планировщик до iretq).

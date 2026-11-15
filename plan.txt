@@ -1054,3 +1054,117 @@ read через block_current_and_switch(WaitKind::Stdin), а не sti; hlt в �
 
 ДАЛЬШЕ (этап A): терминальные удобства (TIOCGWINSZ уже есть),
   затем FS-сервер (ATA+btrfs+VFS в ring 3), video-сервер, XFSE.
+================================================================
+2026-11-15. ПЛАН РАБОТ (составлен после этапа A/шаг 2)
+================================================================
+
+ТОЧКА ОТСЧЁТА (что уже работает):
+  - ring 3: ush, hello, keyboardd, seriald, тестовые программы;
+  - syscall: 40 номеров — fd/VFS/initrd, mmap/munmap/brk, spawn/wait4/
+    kill, IPC, irq_claim/irq_wait, io_in/io_out, ioctl (TIOCGWINSZ,
+    FBIOGET_VSCREENINFO/FSCREENINFO), clock/nanosleep/time/uname/random;
+  - в ядре: VFS initrd + btrfs (767 строк), ATA PIO (190), терминал
+    (720), video/framebuffer (257), планировщик, PMM/куча;
+  - НЕТ: pipe, dup2, fork, execve, poll/select, сигналов, mmap файлов.
+
+ПРИНЦИП: каждый шаг заканчивается работающим ядром и probe-скриптом
+в Bochs. Ядро не растёт новыми подсистемами, а теряет их: драйверы,
+ФС и графика уходят в ring 3, в ядре остаются механизмы.
+
+--- ЭТАП A (завершение): терминал и shell ---
+A3. Терминальные удобства — ближайшая сессия
+  A3.1 poll для stdin (SYS_POLL=7): pollfd{fd, events, revents},
+       POLLIN для stdin/stdout, таймаут 0. Нужен, чтобы shell мог
+       ждать ребёнка и одновременно читать ввод.
+  A3.2 wait4 с WNOHANG (options=1) — неблокирующая проверка ребёнка.
+  A3.3 Ctrl+C/Ctrl+D в ush: цикл wait4(WNOHANG) + poll(stdin);
+       Ctrl+C → kill(pid), строка "^C"; Ctrl+D на пустой строке → exit.
+  A3.4 cd/pwd и ls без аргумента: chdir/getcwd уже есть, cwd хранит ush.
+  A3.5 Пагинация cat/ls по TIOCGWINSZ ("--More--").
+  A3.6 /etc/motd в initrd — текстовый файл для проверки cat.
+  Критерий: probe_ush.py расширен (Ctrl+C на run loop_a, cd /bin, pwd,
+            cat /etc/motd) → RESULT: OK; регресс syscall OK.
+
+A4. Конвейеры и редиректы
+  A4.1 SYS_PIPE (22) + SYS_DUP2 (33): кольцевой буфер 4 КБ, fd-таблица
+       уже есть; dup2 — копия FileHandle с refcount.
+  A4.2 Разбор строки в ush: `|`, `>`, `<`, кавычки; цепочка spawn с
+       подменой fd 0/1/2.
+  Критерий: `ls /bin | cat`, `cat /etc/motd | cat`. Редиректы `>`/`<`
+            и /dev/null — после B: нужен writable FS.
+
+--- ЭТАП B: FS-сервер в ring 3 ---
+B1. Протокол и клиентская библиотека
+  - user/src/fs_proto.rs: Request{op, path, off, len}, Response{status,
+    data}; ops: OPEN/READ/WRITE/CLOSE/STAT/GETDENTS/SEEK/CREATE/
+    UNLINK/MKDIR;
+  - транспорт: IPC (SYS_IPC_SEND/RECV) + разделяемая страница под
+    данные (mmap MAP_SHARED).
+B2. Ядро: маршрутизация
+  - реестр FS-серверов (PID + точка монтирования); syscalls open/read/
+    write/stat/getdents для путей вне initrd → блокирующий IPC-вызов;
+  - initrd остаётся в ядре (read-only /bin), btrfs уходит в сервер;
+  - падение сервера → EIO клиентам, перезапуск по запросу.
+B3. Перенос btrfs + ATA в user-space
+  - user/src/alloc.rs: bump + free-list на brk/mmap (нужен для btrfs
+    и кэшей);
+  - перенос src/btrfs.rs и src/ata.rs: PIO через io_in/io_out,
+    IRQ14/15 через irq_claim/irq_wait;
+  - fsd.elf: IPC-loop + монтирование btrfs.img.
+  Критерий: `ls /mnt`, `cat /mnt/...` из ush через fsd; src/btrfs.rs
+            и src/ata.rs удалены из ядра.
+B4. Живучесть
+  - стресс 200 open/read/close; kill -9 fsd во время чтения и
+    повторный старт; probe_fsd.py.
+  Критерий: данные не теряются, ядро не падает, ошибки — errno.
+
+--- ЭТАП C: video-сервер ---
+C1. Console-сервер
+  - протокол: WRITE(text, attr), SET_CURSOR, CLEAR, GET_WINSIZE;
+  - сервер владеет LFB (open /dev/fb0 + mmap), рисует шрифтом
+    (таблицу шрифтов вынести из ядра в user-библиотеку);
+  - ядро: println! → IPC консоль-серверу, VGA text — аварийный fallback.
+C2. Окна и ввод
+  - протокол: CREATE/DESTROY/MOVE/RESIZE/BLIT, z-order;
+  - события клавиатуры/мыши — активному окну; keyboardd (ring 3)
+    перенаправляет IPC в video-сервер.
+  Критерий: два окна (терминал + часы), переключение по Alt+Tab.
+C3. Терминал как клиент
+  - fd 1 в ush = окно консоль-сервера; ядро больше не рисует текст.
+
+--- ЭТАП D: XFSE ---
+D1. Спецификация
+  - суперблок (magic "XFSE", версия, block_size, inode_count, free);
+  - bitmap блоков, inode 128 Б, каталог = записи (name, ino);
+  - extent-ы (start, len) до 8 на файл + indirect-блок;
+  - без журнала: fsck восстанавливает bitmap обходом дерева.
+D2. mkfs.xfse + fsck
+  - user/src/bin/mkfs_xfse.rs, fsck_xfse.rs; образ — ata1-slave
+    (xfse.img) рядом с btrfs.img.
+D3. Драйвер в fsd
+  - mount/umount, lookup/create/unlink/mkdir/rmdir, read/write/extend,
+    truncate, кэш блоков (LRU 64 блока).
+  Критерий: 1000 файлов, reboot, fsck без ошибок, контрольные суммы
+            до/после.
+
+--- ЭТАП E: POSIX-слой для X11 ---
+E1. Процессы: fork (копирование адресного пространства), execve
+    (загрузка ELF из VFS), wait4 WNOHANG, zombies.
+E2. fd: pipe, dup/dup2, fcntl(O_NONBLOCK), poll/select.
+E3. Сигналы: SIGINT/TERM/KILL/CHLD/SEGV, маски, доставка на границе
+    ядро→user.
+E4. mmap файлов + page cache, msync.
+E5. AF_UNIX сокеты, termios, tty.
+E6. X11-сервер на video-сервере (Xvfb-подобный): core-запросы X11,
+    расширения позже.
+E7. Клиент: статически слинкованные xeyes/xclock (libX11 + libc, без
+    динамического линкера).
+
+ПОРЯДОК И ЗАВИСИМОСТИ:
+  A3 → A4 → B1 → B2 → B3 → B4 → C1 → C2 → C3 → D1 → D2 → D3 →
+  E1 → E2 → E3 → E4 → E5 → E6 → E7.
+  A4 (pipe/dup2) можно отложить до E2: shell без конвейеров работает,
+  но для FS-сервера pipe не нужен — приоритет B важнее.
+
+БЛИЖАЙШАЯ СЕССИЯ: A3 (poll + WNOHANG + Ctrl+C/D + cd/pwd + пагинация).
+

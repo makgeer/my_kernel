@@ -26,7 +26,7 @@
 ### Пользовательские процессы (Ring 3)
 - **create_process** — создание процесса с маппингом кода и стека
 - **create_elf_process** — загрузка ELF64 (PT_LOAD сегменты, флаги страниц из p_flags)
-- **run_process** — двухэтапный переход: `iretq → user_mode_entry → CR3::write(user P4) → iretq → ring 3`
+- **run_process** — планировщик переключает CR3 на P4 процесса и выполняет `iretq` в ring 3
 - **Безопасные syscalls**: `copy_from_user` / `copy_to_user` + `user_range_valid`
 
 ### Системные вызовы (int 0x80, DPL=3)
