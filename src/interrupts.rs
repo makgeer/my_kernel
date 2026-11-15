@@ -4,7 +4,7 @@ use spin::Once;
 use x86_64::instructions::port::Port;
 use x86_64::instructions::interrupts;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
-use x86_64::structures::paging::{page_table::PageTableFlags, PhysFrame};
+use x86_64::structures::paging::PhysFrame;
 use x86_64::structures::gdt::SegmentSelector;
 use x86_64::{PhysAddr, PrivilegeLevel, VirtAddr};
 use x86_64::registers::control::{Cr3, Cr3Flags};
@@ -139,14 +139,11 @@ extern "x86-interrupt" fn double_fault_handler(
     }
     // Диагностика: RSP — стек прерванного контекста, CR2 — адрес при #PF.
     // Если CR2 осмысленный (не 0) → было page fault, а не повреждение iretq.
-    let cr2: u64;
-    unsafe {
-        core::arch::asm!(
-            "mov {cr2}, %cr2",
-            cr2 = out(reg) cr2,
-            options(nomem, nostack, att_syntax)
-        );
-    }
+    //
+    // ВАЖНО: читаем через Cr2::read_raw(), а не инлайн-asm с att_syntax:
+    // в ATT-синтаксисе порядок операндов обратный, и `mov {reg}, %cr2`
+    // записывал в CR2 вместо чтения, из-за чего в лог попадал мусор.
+    let cr2 = x86_64::registers::control::Cr2::read_raw();
     crate::println!(
         "EXCEPTION: DOUBLE FAULT (ticks={}, RIP: 0x{:x}, RSP: 0x{:x}, err: 0x{:x}, CR2: 0x{:x})",
         TIMER_TICKS.load(Ordering::Relaxed),
@@ -320,6 +317,8 @@ pub fn console_receive(data: &[u8]) {
             // Буфер переполнен — байт теряется, но система продолжает работу.
         }
     }
+    // Разбудить процессы, заблокированные в read(fd=0).
+    crate::process_manager::wake_console_readers();
 }
 
 /// Приём текста от user-space сервиса через IPC (ipc_send на PID 1).
@@ -534,6 +533,9 @@ extern "x86-interrupt" fn keyboard_handler(_stack_frame: InterruptStackFrame) {
             // Если буфер переполнен — символ теряется, но не ломает систему
             crate::println!("Keyboard buffer overflow, dropped scancode: 0x{:02x}", scancode);
         }
+        drop(buffer);
+        // Разбудить процессы, ожидающие ввод (read fd=0).
+        crate::process_manager::wake_console_readers();
     }
 
     outb(PIC1, 0x20);
@@ -567,6 +569,8 @@ extern "x86-interrupt" fn serial_irq_handler(_stack_frame: InterruptStackFrame) 
         }
         drop(buffer);
     }
+    // Разбудить процессы, ожидающие ввод (read fd=0).
+    crate::process_manager::wake_console_readers();
     outb(PIC1, 0x20);
 }
 
@@ -574,14 +578,9 @@ extern "x86-interrupt" fn page_fault_handler(
     stack_frame: InterruptStackFrame,
     err_code: PageFaultErrorCode,
 ) {
-    let cr2: u64;
-    unsafe {
-        core::arch::asm!(
-            "mov {cr2}, %cr2",
-            cr2 = out(reg) cr2,
-            options(nomem, nostack, att_syntax)
-        );
-    }
+    // Адрес, вызвавший #PF. Cr2::read_raw() — см. комментарий в
+    // double_fault_handler про att_syntax.
+    let cr2 = x86_64::registers::control::Cr2::read_raw();
     // Прямая serial-диагностика (без println/terminal/lock): #PF может
     // возникнуть в контексте, где terminal или lock повреждены.
     crate::debug::serial_write_str_direct("\n[PF] direct: CR2=0x");
@@ -724,99 +723,14 @@ unsafe extern "C" fn syscall_entry() -> ! {
 }
 
 // ---------------------------------------------------------------------------
-// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): безопасная работа с
-// аргументами системных вызовов — проверка диапазонов в user space и
-// копирование данных между user и kernel (аналог Linux copy_from_user /
-// copy_to_user).
-//
-// ВАЖНО про адресное пространство: обработчик syscall (int 0x80) вызывается
-// с активной CR3 = P4 процесса (CPU не меняет CR3 при прерывании). Поэтому
-// paging::flags_at()/translate() проверяют адреса именно в адресном
-// пространстве процесса, а запись/чтение по user-адресам работает
-// напрямую. Всё это безопасно только благодаря предварительной проверке
-// user_range_valid().
+// Безопасная работа с user-памятью вынесена в `crate::usercopy`.
 // ---------------------------------------------------------------------------
-
-/// Canonical user space (lower half): бит 47 = 0.
-/// Всё выше — higher-half ядра (и лимине-маппинги), user-буферы там
-/// запрещены, даже если страница замаплена.
-const USER_SPACE_TOP: u64 = 0x0000_8000_0000_0000;
-
-/// Проверяет, что адрес лежит в canonical user space.
-fn addr_in_user_space(addr: u64) -> bool {
-    addr < USER_SPACE_TOP
-}
-
-/// Проверяет диапазон [addr, addr+len) в user space процесса:
-/// - не выходит за границы canonical lower half;
-/// - не переполняет u64 (addr + len);
-/// - каждая затронутая страница замаплена (PRESENT) и доступна из ring 3
-///   (USER_ACCESSIBLE);
-/// - если `need_write` — страницы доступны на запись (WRITABLE).
-///
-/// Вызывается ДО копирования/записи — защита от передачи ядру адресов
-/// kernel-памяти, VGA-буфера или unmapped областей (аналог access_ok +
-/// проверка PTE в Linux).
-fn user_range_valid(addr: u64, len: usize, need_write: bool) -> bool {
-    if len == 0 {
-        return true;
-    }
-    if !addr_in_user_space(addr) {
-        return false;
-    }
-    let end = match addr.checked_add(len as u64) {
-        Some(e) => e,
-        None => return false,
-    };
-    // Идём по страницам: каждая должна быть замаплена с нужными флагами.
-    let mut page = addr & !0xFFF;
-    while page < end {
-        let flags = match crate::paging::flags_at(page) {
-            Some(f) => f,
-            None => return false,
-        };
-        if !flags.contains(PageTableFlags::PRESENT)
-            || !flags.contains(PageTableFlags::USER_ACCESSIBLE)
-        {
-            return false;
-        }
-        if need_write && !flags.contains(PageTableFlags::WRITABLE) {
-            return false;
-        }
-        page += 0x1000;
-    }
-    true
-}
-
-/// Копирует `len` байт из user space (адрес `addr`) в kernel-буфер `dst`.
-/// Возвращает false, если диапазон не валиден (копирование не выполнено).
-fn copy_from_user(dst: *mut u8, addr: u64, len: usize) -> bool {
-    if !user_range_valid(addr, len, false) {
-        return false;
-    }
-    unsafe {
-        core::ptr::copy_nonoverlapping(addr as *const u8, dst, len);
-    }
-    true
-}
-
-/// Копирует `len` байт из kernel-буфера `src` в user space (адрес `addr`).
-/// Возвращает false, если диапазон не валиден (копирование не выполнено).
-fn copy_to_user(src: *const u8, addr: u64, len: usize) -> bool {
-    if !user_range_valid(addr, len, true) {
-        return false;
-    }
-    unsafe {
-        core::ptr::copy_nonoverlapping(src, addr as *mut u8, len);
-    }
-    true
-}
 
 /// Применяет переключение на следующий процесс: восстанавливает GPR
 /// из сохранённого контекста, переключает CR3 и модифицирует IRET-фрейм
 /// так, чтобы iretq в syscall_entry вернул управление в ring 3 уже
 /// в адресном пространстве следующего процесса.
-fn apply_process_switch(
+pub(crate) fn apply_process_switch(
     regs: &mut SyscallRegisters,
     frame: &mut InterruptStackFrame,
     info: &crate::process_manager::NextProcessInfo,
@@ -865,7 +779,7 @@ fn apply_process_switch(
 /// Белый список портов ввода-вывода, доступных user-space драйверам
 /// через sys_io_in. Всё остальное (в частности, порты PCI-конфигурации
 /// и DMA) закрыто: драйвер получает только то, что нужно устройству.
-fn port_allowed(port: u16) -> bool {
+pub(crate) fn port_allowed(port: u16) -> bool {
     matches!(
         port,
         // PS/2 контроллер: данные и статус/команды
@@ -889,7 +803,7 @@ fn port_allowed(port: u16) -> bool {
 ///    не подходит: при возврате в ring 0 он не загружает RSP.
 /// 2. Иначе (процесс запущен напрямую) — переход на
 ///    kernel_return_to_shell, который восстановит точку возврата shell.
-fn switch_to_kernel_shell(
+pub(crate) fn switch_to_kernel_shell(
     _regs: &mut SyscallRegisters,
     frame: &mut InterruptStackFrame,
 ) {
@@ -951,459 +865,14 @@ fn syscall_handler_rust(regs: &mut SyscallRegisters) {
         &mut *(ptr as *mut InterruptStackFrame)
     };
 
-    // Номер системного вызова — в eax/rax (как в Linux: eax = номер syscall).
-    let syscall_num = (regs.rax & 0xFFFF_FFFF) as u32;
-    // Аргументы syscall — в rdi/rsi/rdx (SysV ABI).
-    let arg1 = regs.rdi;
-    let arg2 = regs.rsi;
-    let arg3 = regs.rdx;
-
-    // Диспетчер системных вызовов по номеру (eax).
-    // Номера заимствованы у Linux (x86_64):
-    //   0  — read(fd, buf, count) — чтение из stdin (блокирующее)
-    //   1  — write(fd, buf, len) — вывод строки из user space
-    //   24 — yield() — добровольно отдать квант планировщику
-    //   39 — getpid() — PID текущего процесса
-    //   40 — ipc_send(pid, buf, len) — отправка сообщения
-    //   41 — ipc_recv(buf, len) — приём сообщения (блокирующий)
-    //   60 — exit(code) — завершение процесса (возврат в kernel shell)
-    //
-    // ВАЖНО про контекст: обработчик вызван из int 0x80, а CPU при входе
-    // в обработчик НЕ меняет CR3 — он всё ещё указывает на P4 процесса.
-    // Поэтому user-адреса проверяются через paging::flags_at() ПО АКТИВНОЙ
-    // P4 (user_range_valid = аналог access_ok), а сами данные копируются
-    // между user и kernel через copy_from_user/copy_to_user — ядро НЕ работает
-    // с user-буферами напрямую после проверки (защита от подмены
-    // страниц во время копирования).
-    match syscall_num {
-        0 => {
-            // read(fd, buf, count) — чтение из stdin (fd=0).
-            // Реализация БЛОКИРУЮЩАЯ: ждём байт из буфера клавиатуры (IRQ1)
-            // + COM1 (serial). Если данных нет вообще — засыпаем (hlt с IF=1;
-            // RFLAGS из user mode 0x246: прерывания разрешены), просыпаемся
-            // по таймеру/клавиатуре и проверяем снова, пока не появится байт.
-            let fd = arg1;
-            let buf = arg2 as *mut u8;
-            let count = arg3 as usize;
-
-            if fd != 0 {
-                // Поддерживаем только stdin (fd=0)
-                crate::println!("  read: unsupported fd {}", fd);
-                regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EBADF
-            } else if count == 0 {
-                regs.rax = 0;
-            } else {
-                // Ограничение: за один read выдаём не более 256 байт
-                // (размер kernel-буфера ниже).
-                let count = count.min(256);
-
-                // 1. Проверяем, что user-буфер вообще можно писать.
-                if !user_range_valid(buf as u64, count, true) {
-                    crate::println!(
-                        "  read: invalid user buffer at 0x{:x}",
-                        buf as u64
-                    );
-                    regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EFAULT
-                } else {
-                    // 2. Блокирующий сбор данных в kernel-буфер.
-                    //    Источники: буфер клавиатуры (IRQ1) + COM1 (serial).
-                    //    Если данных нет вообще — засыпаем (hlt) до
-                    //    следующего прерывания (IRQ0/IRQ1 пробуждают CPU,
-                    //    обработчики работают на IST-стеках), затем снова
-                    //    проверяем ввод. Цикл прервётся, когда появится
-                    //    хотя бы один байт.
-                    let mut kbuf = [0u8; 256];
-                    let mut n = 0usize;
-
-                    while n == 0 {
-                        {
-                            let mut kb = KEYBOARD_BUFFER.lock();
-                            while n < count {
-                                match kb.first() {
-                                    Some(b) => {
-                                        kbuf[n] = *b;
-                                        kb.remove(0);
-                                        n += 1;
-                                    }
-                                    None => break,
-                                }
-                            }
-                        }
-                        while n < count
-                            && crate::process_manager::irq_owner(4).is_none()
-                            && crate::serial::serial_has_data()
-                        {
-                            kbuf[n] = crate::serial::serial_read();
-                            n += 1;
-                        }
-
-                        if n == 0 {
-                            // Нет данных — спим. КРИТИЧЕСКИ: int 0x80
-                            // сбрасывает IF (прерывания запрещены внутри
-                            // обработчика). hlt с IF=0 НЕ просыпается от
-                            // maskable interrupts (таймер, клавиатура) —
-                            // процесс зависнет навсегда. Поэтому СНАЧАЛА
-                            // sti (разрешаем прерывания — они станут
-                            // доставляться начиная со следующей инструкции),
-                            // ЗАТЕМ hlt (если прерывание уже pending, оно
-                            // сработает до hlt; иначе hlt ждёт следующего).
-                            // Это стандартный safe pattern sti; hlt.
-                            unsafe {
-                                core::arch::asm!(
-                                    "sti",
-                                    "hlt",
-                                    options(nomem, nostack, preserves_flags)
-                                );
-                            }
-                        }
-                    }
-
-                    // 3. Копируем в user space. Диапазон уже проверен выше,
-                    //    поэтому copy_to_user должна успешно завершиться.
-                    if copy_to_user(kbuf.as_ptr(), buf as u64, n) {
-                        regs.rax = n as u64; // прочитано байт
-                    } else {
-                        regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EFAULT
-                    }
-                }
-            }
-        }
-        1 => {
-            // write(fd, buf, len)
-            let fd = arg1;
-            let buf = arg2 as *const u8;
-            let len = arg3 as usize;
-
-            if fd != 1 {
-                // Поддерживаем только stdout (fd=1)
-                crate::println!("  write: unsupported fd {}", fd);
-                regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EBADF
-            } else {
-                // Ограничение на длину: не больше 4096 байт (одна страница),
-                // чтобы копирование/вывод не выполнялись бесконечно при
-                // неверном (огромном) len из user space.
-                let len = len.min(4096);
-
-                // Копируем буфер из user space в kernel-буфер.
-                // copy_from_user проверяет ВСЮ область (каждую страницу):
-                // canonical lower-half, PRESENT, USER_ACCESSIBLE.
-                // После успешной копии ядро работает только со своим
-                // буфером — страницы user-процесса больше не читаются.
-                let mut kbuf = [0u8; 4096];
-                if !copy_from_user(kbuf.as_mut_ptr(), buf as u64, len) {
-                    crate::println!(
-                        "  write: invalid user buffer at 0x{:x}",
-                        buf as u64
-                    );
-                    regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EFAULT
-                } else {
-                    // Выводим байты из kernel-буфера. Непечатные символы
-                    // (кроме \n \r 	) заменяем на '.' — бинарные данные
-                    // не должны ломать терминал/серийный протокол.
-                    for i in 0..len {
-                        let b = kbuf[i];
-                        let c = match b {
-                            b'\n' | b'\r' | 0x09 | 0x20..=0x7e => b as char,
-                            _ => '.',
-                        };
-                        crate::print!("{}", c);
-                    }
-                    regs.rax = len as u64; // возвращаем число записанных байт
-                }
-            }
-        }
-        24 => {
-            // yield() — добровольно отдать квант планировщику.
-            // Текущий процесс остаётся Ready; если других готовых нет,
-            // продолжаем выполнение без переключения.
-            regs.rax = 0;
-
-            let gpr = [
-                regs.rax, regs.rbx, regs.rcx, regs.rdx,
-                regs.rsi, regs.rdi, regs.rbp,
-                regs.r8, regs.r9, regs.r10, regs.r11,
-                regs.r12, regs.r13, regs.r14, regs.r15,
-            ];
-            let rip = frame.instruction_pointer.as_u64();
-            let rsp = frame.stack_pointer.as_u64();
-            let cs = frame.code_segment.0 as u64;
-            let ss = frame.stack_segment.0 as u64;
-            let rflags = frame.cpu_flags.bits() as u64;
-
-            if let Some((_next_idx, info)) =
-                crate::process_manager::yield_current_and_switch(&gpr, rip, rsp, cs, ss, rflags)
-            {
-                apply_process_switch(regs, frame, &info);
-            }
-        }
-        39 => {
-            // getpid() — PID текущего процесса (0 — ядро/shell).
-            regs.rax = crate::process_manager::current_pid().unwrap_or(0) as u64;
-        }
-        42 => {
-            // irq_wait(irq) — блокирующее ожидание аппаратного прерывания.
-            // Основа для user-space драйверов: процесс заявляет IRQ через
-            // irq_claim, затем спит здесь, пока устройство не прервёт CPU.
-            // Возвращает 0 при получении прерывания, -1 при ошибке.
-            let irq = arg1 as u8;
-            if irq >= 16 {
-                regs.rax = 0xFFFF_FFFF_FFFF_FFFF;
-            } else if crate::process_manager::irq_try_consume(irq) {
-                // Прерывание уже накопилось в счётчике — забираем сразу.
-                regs.rax = 0;
-            } else {
-                // Блокируем процесс с причиной Irq(irq). Установка
-                // ожидания и state=Blocked выполняются атомарно внутри
-                // block_current_and_switch. При возобновлении процесс
-                // повторит int 0x80 (RIP-2) и заберёт прерывание
-                // из счётчика (его уже увеличил IRQ-handler).
-                let gpr = [
-                    regs.rax, regs.rbx, regs.rcx, regs.rdx,
-                    regs.rsi, regs.rdi, regs.rbp,
-                    regs.r8, regs.r9, regs.r10, regs.r11,
-                    regs.r12, regs.r13, regs.r14, regs.r15,
-                ];
-                let rip = frame.instruction_pointer.as_u64();
-                let rsp = frame.stack_pointer.as_u64();
-                let cs = frame.code_segment.0 as u64;
-                let ss = frame.stack_segment.0 as u64;
-                let rflags = frame.cpu_flags.bits() as u64;
-
-                match crate::process_manager::block_current_and_switch(
-                    &gpr, rip, rsp, cs, ss, rflags,
-                    crate::process_manager::WaitKind::Irq(irq),
-                ) {
-                    Some((_next_idx, info)) => {
-                        apply_process_switch(regs, frame, &info);
-                    }
-                    None => {
-                        // Некого переключить — процесс остаётся Blocked,
-                        // управление возвращается в kernel shell. Когда
-                        // придёт IRQ, таймер разбудит процесс и запустит
-                        // его из idle-состояния ядра.
-                        switch_to_kernel_shell(regs, frame);
-                    }
-                }
-            }
-        }
-        43 => {
-            // io_in(port) — чтение 8-битного порта ввода-вывода из
-            // user space. Доступ только для процессов-драйверов
-            // (владеющих хотя бы одним IRQ) и только к портам из
-            // белого списка — это аналог capability на порты.
-            let port = arg1 as u16;
-            let pid = crate::process_manager::current_pid().unwrap_or(0);
-
-            let is_driver = (0..16u8).any(|irq| {
-                crate::process_manager::irq_owner(irq) == Some(pid)
-            });
-
-            if !is_driver || !port_allowed(port) {
-                regs.rax = 0xFFFF_FFFF_FFFF_FFFF;
-            } else {
-                let value = unsafe { Port::<u8>::new(port).read() };
-                regs.rax = value as u64;
-            }
-        }
-        44 => {
-            // irq_claim(irq) — заявить владение IRQ (драйвер в user space).
-            // После этого ядро перестаёт само обслуживать устройство и
-            // только уведомляет драйвер через счётчик прерываний.
-            let irq = arg1 as u8;
-            let pid = crate::process_manager::current_pid().unwrap_or(0);
-            regs.rax = if crate::process_manager::claim_irq(irq, pid) {
-                crate::println!("  irq_claim: IRQ{} -> PID={}", irq, pid);
-                0
-            } else {
-                0xFFFF_FFFF_FFFF_FFFF
-            };
-        }
-        40 => {
-            // ipc_send(pid, buf, len)
-            let to_pid = arg1 as usize;
-            let buf = arg2 as *const u8;
-            let len = arg3 as usize;
-            let caller_pid = crate::process_manager::current_pid().unwrap_or(0);
-
-            // Копируем данные из user space в kernel-буфер (безопасно).
-            let mut kbuf = [0u8; crate::process_manager::IPC_MSG_SIZE];
-            let copy_len = len.min(crate::process_manager::IPC_MSG_SIZE);
-            if copy_len > 0 && !copy_from_user(kbuf.as_mut_ptr(), buf as u64, copy_len) {
-                crate::println!("  ipc_send: invalid user buffer at 0x{:x}", buf as u64);
-                regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EFAULT
-            } else if to_pid == 0 {
-                // PID 0 — канал ввода: байты идут в буфер клавиатуры,
-                // откуда их читает shell (sys_read). Capability: только
-                // владелец IRQ1 (PS/2) или IRQ4 (COM1) может поставлять
-                // ввод, иначе любой процесс подделал бы команды shell.
-                let allowed = crate::process_manager::irq_owner(1) == Some(caller_pid)
-                    || crate::process_manager::irq_owner(4) == Some(caller_pid);
-                if allowed {
-                    crate::interrupts::console_receive(&kbuf[..copy_len]);
-                    crate::process_manager::IPC_SENT
-                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    regs.rax = 0;
-                } else {
-                    regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EPERM
-                }
-            } else if to_pid == 1 {
-                // PID 1 — консольный сервис (вывод): драйверы печатают
-                // диагностику, не имея доступа к VGA/framebuffer.
-                // Capability: только процесс-драйвер (владеет IRQ).
-                let is_driver = (0..16u8).any(|irq| {
-                    crate::process_manager::irq_owner(irq) == Some(caller_pid)
-                });
-                if is_driver {
-                    crate::interrupts::console_output(&kbuf[..copy_len]);
-                    crate::process_manager::IPC_SENT
-                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    regs.rax = 0;
-                } else {
-                    regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EPERM
-                }
-            } else {
-                let res = crate::process_manager::ipc_send(to_pid, &kbuf[..copy_len]);
-                if res == crate::process_manager::IPC_FULL {
-                    // Блокирующий send: ящик получателя переполнен.
-                    // Блокируемся с причиной IpcSend(to_pid); при
-                    // возобновлении процесс повторит int 0x80.
-                    let gpr = [
-                        regs.rax, regs.rbx, regs.rcx, regs.rdx,
-                        regs.rsi, regs.rdi, regs.rbp,
-                        regs.r8, regs.r9, regs.r10, regs.r11,
-                        regs.r12, regs.r13, regs.r14, regs.r15,
-                    ];
-                    let rip = frame.instruction_pointer.as_u64();
-                    let rsp = frame.stack_pointer.as_u64();
-                    let cs = frame.code_segment.0 as u64;
-                    let ss = frame.stack_segment.0 as u64;
-                    let rflags = frame.cpu_flags.bits() as u64;
-
-                    match crate::process_manager::block_current_and_switch(
-                        &gpr, rip, rsp, cs, ss, rflags,
-                        crate::process_manager::WaitKind::IpcSend(to_pid),
-                    ) {
-                        Some((_next_idx, info)) => {
-                            apply_process_switch(regs, frame, &info);
-                        }
-                        None => {
-                            regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EAGAIN
-                        }
-                    }
-                } else {
-                    regs.rax = res as u64;
-                    if res != 0 {
-                        crate::println!("  ipc_send: failed (to_pid={})", to_pid);
-                    }
-                }
-            }
-        }
-        41 => {
-            // ipc_recv(buf, len)
-            let buf = arg1 as *mut u8;
-            let len = arg2 as usize;
-
-            // Проверяем, что user-буфер можно писать.
-            if !user_range_valid(buf as u64, len, true) {
-                crate::println!(
-                    "  ipc_recv: invalid user buffer at 0x{:x}",
-                    buf as u64
-                );
-                regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EFAULT
-            } else {
-                let mut kbuf = [0u8; crate::process_manager::IPC_MSG_SIZE];
-                if let Some((from_pid, n)) = crate::process_manager::ipc_recv(&mut kbuf) {
-                    // Копируем данные в user space.
-                    let copy_len = n.min(len);
-                    if copy_to_user(kbuf.as_ptr(), buf as u64, copy_len) {
-                        // Возвращаем from_pid в rax, длину в rdx (как
-                        // дополнительный результат). Процесс знает, от кого
-                        // пришло сообщение и сколько байт скопировано.
-                        regs.rax = from_pid as u64;
-                        regs.rdx = copy_len as u64;
-                    } else {
-                        regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EFAULT
-                    }
-                } else {
-                    // Нет сообщений — блокируем процесс с причиной IpcRecv
-                    // и переключаемся на следующий готовый. При возобновлении
-                    // процесс повторит int 0x80 → ipc_recv снова.
-                    // Собираем GPR в правильном порядке (как GprRegs):
-                    // rax, rbx, rcx, rdx, rsi, rdi, rbp, r8..r15.
-                    let gpr = [
-                        regs.rax, regs.rbx, regs.rcx, regs.rdx,
-                        regs.rsi, regs.rdi, regs.rbp,
-                        regs.r8, regs.r9, regs.r10, regs.r11,
-                        regs.r12, regs.r13, regs.r14, regs.r15,
-                    ];
-                    let rip = frame.instruction_pointer.as_u64();
-                    let rsp = frame.stack_pointer.as_u64();
-                    let cs = frame.code_segment.0 as u64;
-                    let ss = frame.stack_segment.0 as u64;
-                    let rflags = frame.cpu_flags.bits() as u64;
-
-                    match crate::process_manager::block_current_and_switch(
-                        &gpr, rip, rsp, cs, ss, rflags,
-                        crate::process_manager::WaitKind::IpcRecv,
-                    ) {
-                        Some((_next_idx, info)) => {
-                            apply_process_switch(regs, frame, &info);
-                            // iretq в syscall_entry → переход в следующий процесс.
-                        }
-                        None => {
-                            // Нет готовых процессов — блокировка откатана
-                            // внутри block_current_and_switch.
-                            regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: EAGAIN
-                        }
-                    }
-                }
-            }
-        }
-        60 => {
-            // exit(code) — завершение процесса.
-            // Если есть другой готовый процесс — переключаемся на него.
-            // Иначе — возврат в kernel shell.
-            let code = arg1;
-            // PID в сообщении обязателен: без него строка "exit(0)"
-            // читается как завершение shell, хотя завершается
-            // пользовательский процесс (обычно init).
-            match crate::process_manager::current_pid() {
-                Some(pid) => crate::println!("  PID={} exit({})", pid, code),
-                None => crate::println!("  exit({})", code),
-            }
-            regs.rax = 0;
-
-            let next_idx = crate::process_manager::terminate_current();
-
-            match next_idx {
-                Some(idx) => {
-                    // Есть готовый процесс — переключаемся на него.
-                    let info = crate::process_manager::switch_to_next_after_exit(idx);
-                    apply_process_switch(regs, frame, &info);
-                    // iretq в syscall_entry → переход в следующий процесс
-                }
-                None => {
-                    // Нет готовых процессов — возвращаемся в kernel shell.
-                    // Строка нужна, чтобы завершение пользовательского
-                    // процесса не путали с завершением самого shell.
-                    crate::println!("  -> no runnable processes, back to kernel shell");
-                    switch_to_kernel_shell(regs, frame);
-                }
-            }
-        }
-        _ => {
-            crate::println!("  Unknown syscall number: {}", syscall_num);
-            regs.rax = 0xFFFF_FFFF_FFFF_FFFF; // -1: неверный номер
-        }
-    }
-
-    // ВАЖНО: обычные syscall (read/write) НЕ меняют CR3 и IRET-фрейм —
-    // процесс продолжает работать в user mode. CPU не переключает CR3 при
-    // входе в int 0x80, поэтому после iretq в syscall_entry мы окажемся
-    // на прежнем месте в user code с той же P4 (контекст процесса цел).
-    // Только exit() модифицирует фрейм и возвращает в kernel (см. выше).
+    // Единый диспетчер: 6 аргументов, errno, блокировки и переключения.
+    let mut ctx = crate::syscall::SyscallContext::new(regs, frame);
+    crate::syscall::dispatch(&mut ctx);
 }
 
+/// Старый монолитный обработчик. Оставлен на время перехода:
+/// он используется как справка и страховка, пока новый диспетчер
+/// не проверен в Bochs. После рантайм-проверки будет удалён.
 /// Точка возврата из user mode в kernel.
 /// Вызывается после iretq из syscall_handler (через модифицированный IRET-фрейм).
 /// Перезапускает shell — пользователь может продолжить работу.

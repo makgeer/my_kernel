@@ -48,6 +48,8 @@ pub struct Process {
     pub entry_point: u64,
     /// Вершина стека пользователя (виртуальный адрес).
     pub stack_top: u64,
+    /// PID в менеджере процессов (0 — процесс не зарегистрирован).
+    pub pid: usize,
 }
 
 /// Создаёт новый процесс с заданным кодом.
@@ -174,6 +176,7 @@ pub fn create_process(code: &[u8], entry_offset: u64) -> Result<Process, &'stati
         p4_phys,
         entry_point,
         stack_top: USER_STACK_TOP,
+        pid: 0,
     })
 }
 
@@ -260,14 +263,20 @@ pub fn create_elf_process(elf_bytes: &[u8]) -> Result<Process, &'static str> {
     // Регистрируем процесс в менеджере процессов (для вытесняющего
     // планировщика). PID присваивается менеджером. Если менеджер
     // переполнен — процесс всё равно создаётся, но не планируется.
+    let mut pid = 0usize;
     match crate::process_manager::spawn(
         "elf",
         p4_phys,
         load_result.entry_point,
         USER_STACK_TOP,
     ) {
-        Ok(pid) => {
-            println!("  Registered in process manager: PID={}", pid);
+        Ok(new_pid) => {
+            pid = new_pid;
+            // Инициализируем fd-таблицу (stdin/stdout/stderr) и
+            // состояние памяти (brk/mmap) нового процесса.
+            crate::syscall::fd::init_process(new_pid);
+            crate::syscall::mem::init_process(new_pid);
+            println!("  Registered in process manager: PID={}", new_pid);
         }
         Err(e) => {
             println!("  WARNING: process manager full: {}", e);
@@ -278,6 +287,7 @@ pub fn create_elf_process(elf_bytes: &[u8]) -> Result<Process, &'static str> {
         p4_phys,
         entry_point: load_result.entry_point,
         stack_top: USER_STACK_TOP,
+        pid,
     })
 }
 

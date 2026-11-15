@@ -1,0 +1,258 @@
+//! Системные вызовы Malinka — единый диспетчер.
+//!
+//! Архитектура:
+//! - `SyscallArgs` — 6 аргументов в регистрах (rdi, rsi, rdx, r10, r8, r9),
+//!   как в SysV ABI / Linux x86_64;
+//! - `SyscallContext` — доступ к регистрам, IRET-фрейму и возможность
+//!   заблокировать/переключить текущий процесс;
+//! - `dispatch()` — таблица номеров → обработчики;
+//! - каждый подмодуль отвечает за свою группу вызовов.
+//!
+//! Соглашение о возврате: неотрицательное значение — успех,
+//! отрицательное `-errno` — ошибка (см. `errno`).
+
+pub mod console;
+pub mod errno;
+pub mod fd;
+pub mod fs;
+pub mod ioctl;
+pub mod mem;
+pub mod proc;
+pub mod time;
+
+use crate::interrupts::SyscallRegisters;
+use crate::process_manager::WaitKind;
+use x86_64::structures::idt::InterruptStackFrame;
+
+// ── Номера системных вызовов (Linux x86_64-совместимые) ──────────────
+
+pub const SYS_READ: u64 = 0;
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_OPEN: u64 = 2;
+pub const SYS_CLOSE: u64 = 3;
+pub const SYS_STAT: u64 = 4;
+pub const SYS_FSTAT: u64 = 5;
+pub const SYS_LSEEK: u64 = 8;
+pub const SYS_MMAP: u64 = 9;
+pub const SYS_MUNMAP: u64 = 11;
+pub const SYS_BRK: u64 = 12;
+pub const SYS_IOCTL: u64 = 16;
+pub const SYS_PREAD64: u64 = 17;
+pub const SYS_PWRITE64: u64 = 18;
+pub const SYS_YIELD: u64 = 24;
+pub const SYS_NANOSLEEP: u64 = 35;
+pub const SYS_GETPID: u64 = 39;
+pub const SYS_IPC_SEND: u64 = 40;
+pub const SYS_IPC_RECV: u64 = 41;
+pub const SYS_IRQ_WAIT: u64 = 42;
+pub const SYS_IO_IN: u64 = 43;
+pub const SYS_IRQ_CLAIM: u64 = 44;
+pub const SYS_FORK: u64 = 57;
+pub const SYS_EXECVE: u64 = 59;
+pub const SYS_EXIT: u64 = 60;
+pub const SYS_WAIT4: u64 = 61;
+pub const SYS_KILL: u64 = 62;
+pub const SYS_UNAME: u64 = 63;
+pub const SYS_GETDENTS: u64 = 78;
+pub const SYS_GETCWD: u64 = 79;
+pub const SYS_CHDIR: u64 = 80;
+pub const SYS_GETUID: u64 = 102;
+pub const SYS_GETGID: u64 = 104;
+pub const SYS_GETPPID: u64 = 110;
+pub const SYS_GETTID: u64 = 186;
+pub const SYS_TIME: u64 = 201;
+pub const SYS_GETDENTS64: u64 = 217;
+pub const SYS_CLOCK_GETTIME: u64 = 228;
+pub const SYS_OPENAT: u64 = 257;
+pub const SYS_NEWFSTATAT: u64 = 262;
+pub const SYS_GETRANDOM: u64 = 318;
+/// Собственный вызов Malinka: запуск ELF из VFS по пути.
+pub const SYS_SPAWN: u64 = 1000;
+
+/// Аргументы системного вызова.
+#[derive(Clone, Copy)]
+pub struct SyscallArgs {
+    pub nr: u64,
+    /// a1=rdi, a2=rsi, a3=rdx, a4=r10, a5=r8, a6=r9.
+    pub a: [u64; 6],
+}
+
+impl SyscallArgs {
+    /// Извлекает аргументы из сохранённых регистров.
+    pub fn from_regs(regs: &SyscallRegisters) -> Self {
+        Self {
+            nr: regs.rax,
+            a: [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+        }
+    }
+
+    #[inline]
+    pub fn arg(&self, index: usize) -> u64 {
+        self.a.get(index).copied().unwrap_or(0)
+    }
+}
+
+/// Контекст выполнения системного вызова.
+///
+/// Даёт обработчикам доступ к регистрам (результат в rax) и IRET-фрейму,
+/// а также возможность блокировки с переключением на другой процесс.
+pub struct SyscallContext<'a> {
+    pub regs: &'a mut SyscallRegisters,
+    pub frame: &'a mut InterruptStackFrame,
+    pub args: SyscallArgs,
+    /// true, если контекст уже переключён на другой процесс/ядро.
+    /// Диспетчер не должен перезаписывать rax после переключения.
+    pub switched: bool,
+}
+
+impl<'a> SyscallContext<'a> {
+    pub fn new(regs: &'a mut SyscallRegisters, frame: &'a mut InterruptStackFrame) -> Self {
+        let args = SyscallArgs::from_regs(regs);
+        Self {
+            regs,
+            frame,
+            args,
+            switched: false,
+        }
+    }
+
+    /// Устанавливает результат системного вызова (если не было переключения).
+    pub fn set_result(&mut self, value: i64) {
+        if !self.switched {
+            self.regs.rax = value as u64;
+        }
+    }
+
+    /// Блокирует текущий процесс и переключается на следующий готовый.
+    ///
+    /// Возвращает true, если произошло переключение (контекст изменён),
+    /// false — если готовых процессов нет и блокировка откатана.
+    ///
+    /// RIP для возобновления — на 2 байта назад (начало `int 0x80`):
+    /// после пробуждения процесс повторит системный вызов и заново
+    /// проверит условие (данные появились, ребёнок завершился и т.д.).
+    pub fn block(&mut self, wait: WaitKind) -> bool {
+        let gpr = [
+            self.regs.rax, self.regs.rbx, self.regs.rcx, self.regs.rdx,
+            self.regs.rsi, self.regs.rdi, self.regs.rbp,
+            self.regs.r8, self.regs.r9, self.regs.r10, self.regs.r11,
+            self.regs.r12, self.regs.r13, self.regs.r14, self.regs.r15,
+        ];
+        let rip = self.frame.instruction_pointer.as_u64();
+        let rsp = self.frame.stack_pointer.as_u64();
+        let cs = self.frame.code_segment.0 as u64;
+        let ss = self.frame.stack_segment.0 as u64;
+        let rflags = self.frame.cpu_flags.bits() as u64;
+
+        match crate::process_manager::block_current_and_switch(
+            &gpr, rip, rsp, cs, ss, rflags, wait,
+        ) {
+            Some((_idx, info)) => {
+                crate::interrupts::apply_process_switch(self.regs, self.frame, &info);
+                self.switched = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Завершает текущий процесс и переключается на следующий.
+    /// Возврата в user space этого процесса не будет.
+    pub fn exit_current(&mut self, code: i64) {
+        crate::process_manager::set_exit_code_and_wake_parent(code);
+        match crate::process_manager::terminate_current() {
+            Some(idx) => {
+                let info = crate::process_manager::switch_to_next_after_exit(idx);
+                crate::interrupts::apply_process_switch(self.regs, self.frame, &info);
+            }
+            None => {
+                crate::interrupts::switch_to_kernel_shell(self.regs, self.frame);
+            }
+        }
+        self.switched = true;
+    }
+
+    /// Добровольно отдаёт квант планировщику.
+    pub fn yield_now(&mut self) {
+        let gpr = [
+            self.regs.rax, self.regs.rbx, self.regs.rcx, self.regs.rdx,
+            self.regs.rsi, self.regs.rdi, self.regs.rbp,
+            self.regs.r8, self.regs.r9, self.regs.r10, self.regs.r11,
+            self.regs.r12, self.regs.r13, self.regs.r14, self.regs.r15,
+        ];
+        let rip = self.frame.instruction_pointer.as_u64();
+        let rsp = self.frame.stack_pointer.as_u64();
+        let cs = self.frame.code_segment.0 as u64;
+        let ss = self.frame.stack_segment.0 as u64;
+        let rflags = self.frame.cpu_flags.bits() as u64;
+
+        if let Some((_idx, info)) =
+            crate::process_manager::yield_current_and_switch(&gpr, rip, rsp, cs, ss, rflags)
+        {
+            crate::interrupts::apply_process_switch(self.regs, self.frame, &info);
+            self.switched = true;
+        }
+    }
+}
+
+/// Единая точка входа для всех системных вызовов.
+pub fn dispatch(ctx: &mut SyscallContext) {
+    let result: i64 = match ctx.args.nr {
+        SYS_READ => fs::sys_read(ctx),
+        SYS_WRITE => fs::sys_write(ctx),
+        SYS_OPEN => fs::sys_open(ctx),
+        SYS_OPENAT => fs::sys_openat(ctx),
+        SYS_CLOSE => fs::sys_close(ctx),
+        SYS_STAT => fs::sys_stat(ctx),
+        SYS_NEWFSTATAT => fs::sys_newfstatat(ctx),
+        SYS_FSTAT => fs::sys_fstat(ctx),
+        SYS_LSEEK => fs::sys_lseek(ctx),
+        SYS_GETDENTS => fs::sys_getdents(ctx),
+        SYS_GETDENTS64 => fs::sys_getdents64(ctx),
+        SYS_PREAD64 => fs::sys_pread64(ctx),
+        SYS_PWRITE64 => fs::sys_pwrite64(ctx),
+
+        SYS_MMAP => mem::sys_mmap(ctx),
+        SYS_MUNMAP => mem::sys_munmap(ctx),
+        SYS_BRK => mem::sys_brk(ctx),
+
+        SYS_GETPID => proc::sys_getpid(ctx),
+        SYS_GETPPID => proc::sys_getppid(ctx),
+        SYS_GETTID => proc::sys_gettid(ctx),
+        SYS_EXIT => {
+            proc::sys_exit(ctx);
+            0
+        }
+        SYS_YIELD => {
+            ctx.yield_now();
+            0
+        }
+        SYS_SPAWN => proc::sys_spawn(ctx),
+        SYS_EXECVE => proc::sys_execve(ctx),
+        SYS_WAIT4 => proc::sys_wait4(ctx),
+        SYS_KILL => proc::sys_kill(ctx),
+        SYS_FORK => -errno::ENOSYS,
+
+        SYS_IPC_SEND => proc::sys_ipc_send(ctx),
+        SYS_IPC_RECV => proc::sys_ipc_recv(ctx),
+        SYS_IRQ_WAIT => proc::sys_irq_wait(ctx),
+        SYS_IRQ_CLAIM => proc::sys_irq_claim(ctx),
+        SYS_IO_IN => proc::sys_io_in(ctx),
+
+        SYS_IOCTL => ioctl::sys_ioctl(ctx),
+        SYS_CLOCK_GETTIME => time::sys_clock_gettime(ctx),
+        SYS_NANOSLEEP => time::sys_nanosleep(ctx),
+        SYS_TIME => time::sys_time(ctx),
+        SYS_UNAME => time::sys_uname(ctx),
+        SYS_GETRANDOM => time::sys_getrandom(ctx),
+
+        SYS_GETUID => 0,
+        SYS_GETGID => 0,
+        SYS_GETCWD => fs::sys_getcwd(ctx),
+        SYS_CHDIR => fs::sys_chdir(ctx),
+
+        _ => -errno::ENOSYS,
+    };
+
+    ctx.set_result(result);
+}

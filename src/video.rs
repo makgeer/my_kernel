@@ -81,6 +81,27 @@ pub fn fb_read_px(offset: usize) -> u32 {
     unsafe { core::ptr::read_volatile(VESA_FRAMEBUFFER.add(offset)) }
 }
 
+/// Физический адрес начала framebuffer (для mmap).
+///
+/// `VESA_FRAMEBUFFER` — виртуальный адрес в HHDM, поэтому физический
+/// получается вычитанием HHDM offset. None — framebuffer не настроен
+/// (сборка no-fb или Limine не выдал режим).
+#[cfg(feature = "fb")]
+pub fn fb_phys_addr() -> Option<u64> {
+    unsafe {
+        if VESA_FRAMEBUFFER.is_null() {
+            return None;
+        }
+        Some((VESA_FRAMEBUFFER as u64).wrapping_sub(crate::paging::hhdm_offset()))
+    }
+}
+
+/// Размер framebuffer в байтах (pitch * height).
+#[cfg(feature = "fb")]
+pub fn fb_byte_size() -> usize {
+    unsafe { VESA_PITCH as usize * VESA_HEIGHT as usize }
+}
+
 // --- Шрифты ---
 
 /// Индекс текущего шрифта в `fonts::FONTS`.

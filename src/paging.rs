@@ -94,6 +94,18 @@ pub fn map_page(virt: u64, phys: u64, flags: PageTableFlags) -> Result<(), &'sta
 
     let (p4_idx, p3_idx, p2_idx, p1_idx) = virt_to_indices(virt);
 
+    // Промежуточные таблицы обязаны иметь USER_ACCESSIBLE, если конечная
+    // страница доступна из ring 3: CPU проверяет U/S на КАЖДОМ уровне.
+    // Иначе user-доступ даёт #PF (err=0x7) даже при корректном PTE.
+    let user = flags.contains(PageTableFlags::USER_ACCESSIBLE);
+    let mut table_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    if user {
+        table_flags |= PageTableFlags::USER_ACCESSIBLE;
+    }
+    // Если запись уже существует без USER_ACCESSIBLE (таблица создана
+    // ядром раньше), её нужно «поднять» до user-уровня.
+    let mut upgraded = false;
+
     // Получаем физический адрес активной P4 таблицы из CR3
     let (p4_frame, _) = Cr3::read();
     let p4_phys = p4_frame.start_address().as_u64();
@@ -112,12 +124,13 @@ pub fn map_page(virt: u64, phys: u64, flags: PageTableFlags) -> Result<(), &'sta
             (*phys_to_virt(new_frame)).zero();
             // P4 → P3: PRESENT | WRITABLE (таблицы должны быть writable,
             // иначе CPU не сможет изменять записи в нижних уровнях)
-            p3_entry.set_addr(
-                PhysAddr::new(new_frame),
-                PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
-            );
+            p3_entry.set_addr(PhysAddr::new(new_frame), table_flags);
         } else {
             p3_phys = p3_entry.addr().as_u64();
+            if user && !p3_entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+                p3_entry.set_addr(PhysAddr::new(p3_phys), p3_entry.flags() | PageTableFlags::USER_ACCESSIBLE);
+                upgraded = true;
+            }
         }
 
         // --- P2 таблица ---
@@ -128,12 +141,13 @@ pub fn map_page(virt: u64, phys: u64, flags: PageTableFlags) -> Result<(), &'sta
             let new_frame = pmm::alloc_frame().ok_or("PMM: out of memory for P2 table")?;
             p2_phys = new_frame;
             (*phys_to_virt(new_frame)).zero();
-            p2_entry.set_addr(
-                PhysAddr::new(new_frame),
-                PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
-            );
+            p2_entry.set_addr(PhysAddr::new(new_frame), table_flags);
         } else {
             p2_phys = p2_entry.addr().as_u64();
+            if user && !p2_entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+                p2_entry.set_addr(PhysAddr::new(p2_phys), p2_entry.flags() | PageTableFlags::USER_ACCESSIBLE);
+                upgraded = true;
+            }
         }
 
         // --- P1 таблица ---
@@ -144,12 +158,13 @@ pub fn map_page(virt: u64, phys: u64, flags: PageTableFlags) -> Result<(), &'sta
             let new_frame = pmm::alloc_frame().ok_or("PMM: out of memory for P1 table")?;
             p1_phys = new_frame;
             (*phys_to_virt(new_frame)).zero();
-            p1_entry.set_addr(
-                PhysAddr::new(new_frame),
-                PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
-            );
+            p1_entry.set_addr(PhysAddr::new(new_frame), table_flags);
         } else {
             p1_phys = p1_entry.addr().as_u64();
+            if user && !p1_entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+                p1_entry.set_addr(PhysAddr::new(p1_phys), p1_entry.flags() | PageTableFlags::USER_ACCESSIBLE);
+                upgraded = true;
+            }
         }
 
         // --- Запись P1: мапим виртуальную страницу на физический фрейм ---
@@ -158,8 +173,14 @@ pub fn map_page(virt: u64, phys: u64, flags: PageTableFlags) -> Result<(), &'sta
     }
 
     // Инвалидируем TLB для этой страницы — иначе CPU может использовать
-    // устаревший кэш и писать не туда.
-    x86_64::instructions::tlb::flush(VirtAddr::new(virt));
+    // устаревший кэш и писать не туда. Если менялись флаги уже
+    // существующих промежуточных таблиц, сбрасываем TLB целиком:
+    // одна запись кэша могла покрывать целый диапазон адресов.
+    if upgraded {
+        x86_64::instructions::tlb::flush_all();
+    } else {
+        x86_64::instructions::tlb::flush(VirtAddr::new(virt));
+    }
 
     Ok(())
 }

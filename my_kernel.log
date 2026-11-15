@@ -4301,3 +4301,76 @@ shell::read_line, то есть точка возврата КОРРЕКТНА.
   требование fb-сборки (с объяснением симптомов).
 
 
+================================================================
+2026-11-15: ПОЛНЫЙ СТЕК СИСТЕМНЫХ ВЫЗОВОВ
+================================================================
+
+ЦЕЛЬ: вынести syscall из монолитного match в interrupts.rs в
+модуль с Linux-совместимой таблицей номеров, 6 аргументами
+(rdi/rsi/rdx/r10/r8/r9) и поддержкой дескрипторов, памяти и
+процессов — как основу для user-space shell/сервисов.
+
+НОВЫЕ ФАЙЛЫ:
+  src/usercopy.rs        — copy_from_user/copy_to_user/user_range_valid,
+                           copy_cstr_from_user (граница user-space
+                           0x0000_8000_0000_0000, строка <= 256 байт).
+  src/syscall/mod.rs     — SyscallArgs, SyscallContext (set_result/
+                           block/exit_current/yield_now), SYS_*, dispatch.
+  src/syscall/errno.rs   — errno (+ENODEV, +ESPIPE).
+  src/syscall/fd.rs      — FdTable на процесс (16 слотов), FdKind:
+                           ConsoleIn/ConsoleOut/Vfs/Directory/FrameBuffer,
+                           общая таблица открытых файлов.
+  src/syscall/console.rs — блокирующее чтение (sti;hlt + wake).
+  src/syscall/fs.rs      — read/write/open/openat/close/stat/fstat/
+                           newfstatat/lseek/getdents/getdents64/
+                           pread64/pwrite64/getcwd/chdir; /dev/fb0.
+  src/syscall/mem.rs     — mmap/munmap/brk; heap с 0x4000_0002_0000,
+                           mmap с 0x5000_0000_0000, framebuffer mmap.
+  src/syscall/proc.rs    — getpid/gettid/getppid/exit/spawn/wait4/kill/
+                           ipc_send/ipc_recv/irq_wait/irq_claim/io_in.
+  src/syscall/time.rs    — clock_gettime/nanosleep/time/uname/getrandom.
+  src/syscall/ioctl.rs   — TIOCGWINSZ, FBIOGET_VSCREENINFO/FSCREENINFO.
+  user_programs/syscall_full.asm — сквозной тест: getpid -> open ->
+                           read -> close -> mmap -> getpid -> запись и
+                           чтение mmap -> brk -> write("SYS OK") -> exit(0).
+  tools/probe_syscall.py — headless Bochs (nogui + COM1 socket) с
+                           автоподачей `run /bin/syscall_full.elf`.
+
+ИЗМЕНЕНО:
+  interrupts.rs — syscall_handler_rust стал тонкой обёрткой над
+    syscall::dispatch; legacy-обработчик (~445 строк) удалён после
+    успешного прогона; usercopy-импорты убраны; port_allowed,
+    apply_process_switch, switch_to_kernel_shell — pub(crate).
+  process_manager.rs — WaitKind + Sleep(u64)/ConsoleIn/Child(i64),
+    parent_pid/exit_code/exit_pending, current_slot/slot_of_pid/
+    current_parent_pid, set_exit_code_and_wake_parent, take_child_exit,
+    wake_sleepers, wake_console_readers.
+  process.rs — Process.pid; create_elf_process вызывает
+    fd::init_process и mem::init_process.
+  fs_initrd.rs — syscall_full.elf (12 программ); build.rs — линковка
+    через syscall_test.ld.
+  video.rs — fb_phys_addr/fb_byte_size для mmap framebuffer.
+  paging.rs — map_page поднимает USER_ACCESSIBLE на промежуточных
+    таблицах (иначе ring 3 получает #PF при корректном PTE).
+
+ДЕФЕКТЫ, НАЙДЕННЫЕ ПРИ ПРОГОНЕ:
+  1. mmap возвращал корректный адрес (dispatch: rax_after=0x5000...),
+     но запись из ring 3 падала. Причина: map_page создавал P3/P2/P1
+     только с PRESENT|WRITABLE, а CPU проверяет U/S на КАЖДОМ уровне.
+     ИСПРАВЛЕНО: USER_ACCESSIBLE в промежуточных записях при
+     user-маппинге, подъём уже существующих записей, flush_all.
+  2. Ложный след: в логе #PF печатался CR2=0xffffffffffffffff.
+     Причина — чтение CR2 через inline asm с att_syntax:
+     `mov {reg}, %cr2` в ATT означает запись В CR2, а печатался
+     неинициализированный регистр. ИСПРАВЛЕНО: Cr2::read_raw() в
+     page_fault_handler и double_fault_handler.
+
+ПРОВЕРКА:
+  cargo check — OK (22 warning про неиспользуемые константы).
+  ./make_iso.sh no-fb — OK.
+  python3 tools/probe_syscall.py:
+    mmap(anon) -> 0x500000000000
+    SYS OK
+    PID=1 exit(0)
+    process PID=1 (elf) -> Terminated
+  Исключений и PANIC нет.

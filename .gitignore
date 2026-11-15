@@ -41,6 +41,9 @@ probe_serial.log
 session_bochs.out
 session_report.txt
 session_serial.log
+# Артефакты tools/probe_syscall.py
+probe_syscall.log
+probe_syscall_bochs.out
 /snapshot.bmp
 # Python-кэш (tools/)
 __pycache__/

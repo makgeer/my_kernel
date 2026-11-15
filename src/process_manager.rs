@@ -208,6 +208,12 @@ pub enum WaitKind {
     IpcRecv,
     /// Ожидание освобождения ящика получателя (ipc_send #40).
     IpcSend(usize),
+    /// Ожидание завершения ребёнка (wait4 #61). pid = -1 — любой.
+    Child(i64),
+    /// Ожидание наступления тика таймера (nanosleep #35).
+    Sleep(u64),
+    /// Ожидание ввода с консоли (read #0, fd=0).
+    ConsoleIn,
 }
 
 /// Сохранённый контекст CPU для переключения между процессами.
@@ -354,6 +360,12 @@ pub struct ManagedProcess {
     /// Причина текущей блокировки (None — процесс не заблокирован).
     /// Используется механизмом доставки прерываний и блокирующим IPC.
     pub wait: WaitKind,
+    /// PID родителя (0 — процесс создан ядром/shell).
+    pub parent_pid: usize,
+    /// Код завершения (для wait4).
+    pub exit_code: i64,
+    /// Код завершения ещё не забран родителем.
+    pub exit_pending: bool,
 }
 
 impl ManagedProcess {
@@ -364,6 +376,18 @@ impl ManagedProcess {
         p4_phys: u64,
         entry_point: u64,
         stack_top: u64,
+    ) -> Self {
+        Self::new_with_parent(pid, name, p4_phys, entry_point, stack_top, 0)
+    }
+
+    /// Создаёт новый процесс с указанным родителем.
+    pub fn new_with_parent(
+        pid: usize,
+        name: &'static str,
+        p4_phys: u64,
+        entry_point: u64,
+        stack_top: u64,
+        parent_pid: usize,
     ) -> Self {
         Self {
             pid,
@@ -378,6 +402,9 @@ impl ManagedProcess {
             started: false,
             mailbox: Mailbox::new(),
             wait: WaitKind::None,
+            parent_pid,
+            exit_code: 0,
+            exit_pending: false,
         }
     }
 }
@@ -412,11 +439,29 @@ impl ProcessManager {
     ///
     /// Возвращает PID при успехе, или ошибку если нет свободных слотов.
     pub fn add(&mut self, name: &'static str, p4_phys: u64, entry_point: u64, stack_top: u64) -> Result<usize, &'static str> {
+        self.add_with_parent(name, p4_phys, entry_point, stack_top, 0)
+    }
+
+    /// Добавляет процесс с указанным родителем.
+    pub fn add_with_parent(
+        &mut self,
+        name: &'static str,
+        p4_phys: u64,
+        entry_point: u64,
+        stack_top: u64,
+        parent_pid: usize,
+    ) -> Result<usize, &'static str> {
         for i in 0..MAX_PROCESSES {
-            if self.processes[i].is_none() || self.processes[i].as_ref().unwrap().state == ProcessState::Terminated {
+            let reusable = match self.processes[i].as_ref() {
+                None => true,
+                Some(p) => p.state == ProcessState::Terminated && !p.exit_pending,
+            };
+            if reusable {
                 let pid = self.next_pid;
                 self.next_pid += 1;
-                self.processes[i] = Some(ManagedProcess::new(pid, name, p4_phys, entry_point, stack_top));
+                self.processes[i] = Some(ManagedProcess::new_with_parent(
+                    pid, name, p4_phys, entry_point, stack_top, parent_pid,
+                ));
                 return Ok(pid);
             }
         }
@@ -603,7 +648,12 @@ pub static PROCESS_MANAGER: Mutex<ProcessManager> = Mutex::new(ProcessManager::n
 /// чтобы timer IRQ не попытался залочить PROCESS_MANAGER повторно → deadlock.
 pub fn spawn(name: &'static str, p4_phys: u64, entry_point: u64, stack_top: u64) -> Result<usize, &'static str> {
     interrupts::without_interrupts(|| {
-        PROCESS_MANAGER.lock().add(name, p4_phys, entry_point, stack_top)
+        let mut pm = PROCESS_MANAGER.lock();
+        let parent = pm
+            .current
+            .and_then(|idx| pm.processes[idx].as_ref().map(|p| p.pid))
+            .unwrap_or(0);
+        pm.add_with_parent(name, p4_phys, entry_point, stack_top, parent)
     })
 }
 
@@ -919,6 +969,150 @@ pub fn current_pid() -> Option<usize> {
         pm.current
             .and_then(|idx| pm.processes[idx].as_ref().map(|p| p.pid))
     })
+}
+
+/// Индекс слота текущего процесса (для fd-таблиц и mmap-состояния).
+pub fn current_slot() -> Option<usize> {
+    interrupts::without_interrupts(|| PROCESS_MANAGER.lock().current)
+}
+
+/// Индекс слота процесса по PID.
+pub fn slot_of_pid(pid: usize) -> Option<usize> {
+    interrupts::without_interrupts(|| {
+        let pm = PROCESS_MANAGER.lock();
+        (0..MAX_PROCESSES).find(|&i| {
+            pm.processes[i]
+                .as_ref()
+                .map(|p| p.pid == pid && p.state != ProcessState::Terminated)
+                .unwrap_or(false)
+        })
+    })
+}
+
+/// PID родителя текущего процесса.
+pub fn current_parent_pid() -> Option<usize> {
+    interrupts::without_interrupts(|| {
+        let pm = PROCESS_MANAGER.lock();
+        pm.current
+            .and_then(|idx| pm.processes[idx].as_ref().map(|p| p.parent_pid))
+    })
+}
+
+/// Сохраняет код завершения текущего процесса и будит родителя,
+/// ожидающего `wait4`.
+pub fn set_exit_code_and_wake_parent(code: i64) {
+    interrupts::without_interrupts(|| {
+        let mut pm = PROCESS_MANAGER.lock();
+        let cur_idx = match pm.current {
+            Some(idx) => idx,
+            None => return,
+        };
+        let (pid, parent) = match pm.processes[cur_idx].as_ref() {
+            Some(p) => (p.pid, p.parent_pid),
+            None => return,
+        };
+        if let Some(p) = pm.processes[cur_idx].as_mut() {
+            p.exit_code = code;
+            p.exit_pending = true;
+        }
+        if parent == 0 {
+            return;
+        }
+        for i in 0..MAX_PROCESSES {
+            let should_wake = pm.processes[i]
+                .as_ref()
+                .map(|p| {
+                    p.pid == parent
+                        && p.state == ProcessState::Blocked
+                        && matches!(p.wait, WaitKind::Child(w) if w == -1 || w == pid as i64)
+                })
+                .unwrap_or(false);
+            if should_wake {
+                if let Some(p) = pm.processes[i].as_mut() {
+                    p.wait = WaitKind::None;
+                    p.state = ProcessState::Ready;
+                }
+            }
+        }
+    })
+}
+
+/// Забирает код завершения ребёнка. `child_pid == -1` — любой ребёнок.
+pub fn take_child_exit(parent_pid: usize, child_pid: i64) -> Option<(usize, i64)> {
+    interrupts::without_interrupts(|| {
+        let mut pm = PROCESS_MANAGER.lock();
+        for i in 0..MAX_PROCESSES {
+            let candidate = pm.processes[i]
+                .as_ref()
+                .map(|p| {
+                    p.parent_pid == parent_pid
+                        && p.state == ProcessState::Terminated
+                        && p.exit_pending
+                        && (child_pid == -1 || p.pid as i64 == child_pid)
+                })
+                .unwrap_or(false);
+            if candidate {
+                let p = pm.processes[i].as_mut().unwrap();
+                p.exit_pending = false;
+                return Some((p.pid, p.exit_code));
+            }
+        }
+        None
+    })
+}
+
+/// Есть ли у процесса ребёнок с указанным PID (или любой при -1).
+pub fn has_child(parent_pid: usize, child_pid: i64) -> bool {
+    interrupts::without_interrupts(|| {
+        let pm = PROCESS_MANAGER.lock();
+        (0..MAX_PROCESSES).any(|i| {
+            pm.processes[i]
+                .as_ref()
+                .map(|p| {
+                    p.parent_pid == parent_pid
+                        && p.state != ProcessState::Terminated
+                        && (child_pid == -1 || p.pid as i64 == child_pid)
+                })
+                .unwrap_or(false)
+        })
+    })
+}
+
+/// Будит процессы, ожидающие наступления тика (nanosleep).
+pub fn wake_sleepers(now: u64) {
+    let mut pm = PROCESS_MANAGER.lock();
+    for i in 0..MAX_PROCESSES {
+        let should_wake = pm.processes[i]
+            .as_ref()
+            .map(|p| p.state == ProcessState::Blocked && matches!(p.wait, WaitKind::Sleep(t) if now >= t))
+            .unwrap_or(false);
+        if should_wake {
+            if let Some(p) = pm.processes[i].as_mut() {
+                p.wait = WaitKind::None;
+                p.state = ProcessState::Ready;
+            }
+        }
+    }
+}
+
+/// Будит процессы, ожидающие ввод с консоли.
+///
+/// Вызывается после поступления байта в KEYBOARD_BUFFER (IRQ1, IRQ4
+/// или user-space драйвер через ipc_send на PID 0).
+pub fn wake_console_readers() {
+    let mut pm = PROCESS_MANAGER.lock();
+    for i in 0..MAX_PROCESSES {
+        let should_wake = pm.processes[i]
+            .as_ref()
+            .map(|p| p.state == ProcessState::Blocked && p.wait == WaitKind::ConsoleIn)
+            .unwrap_or(false);
+        if should_wake {
+            if let Some(p) = pm.processes[i].as_mut() {
+                p.wait = WaitKind::None;
+                p.state = ProcessState::Ready;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1346,7 +1540,12 @@ pub extern "C" fn timer_schedule_rust(
     rsp_at_entry: u64,
 ) -> bool {
     // Счётчик тиков для диагностики
-    crate::interrupts::TIMER_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let now = crate::interrupts::TIMER_TICKS
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed) as u64
+        + 1;
+
+    // Будим процессы, чей nanosleep истёк.
+    wake_sleepers(now);
 
     // Реальные RSP/SS прерванного контекста.
     //

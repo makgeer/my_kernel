@@ -19,6 +19,7 @@ static ARROW_TEST: &[u8] = include_bytes!("../user_programs/arrow_test.elf");
 static SYSINFO: &[u8] = include_bytes!("../user_programs/sysinfo.elf");
 static KEYBOARDD: &[u8] = include_bytes!("../user_programs/keyboardd.elf");
 static SERIALD: &[u8] = include_bytes!("../user_programs/seriald.elf");
+static SYSCALL_FULL: &[u8] = include_bytes!("../user_programs/syscall_full.elf");
 
 /// Создаёт каталог /bin с программами.
 fn create_bin_dir() -> FsNode {
@@ -34,6 +35,7 @@ fn create_bin_dir() -> FsNode {
     bin.add_child(Box::new(FsNode::file("sysinfo.elf", SYSINFO)));
     bin.add_child(Box::new(FsNode::file("keyboardd.elf", KEYBOARDD)));
     bin.add_child(Box::new(FsNode::file("seriald.elf", SERIALD)));
+    bin.add_child(Box::new(FsNode::file("syscall_full.elf", SYSCALL_FULL)));
     bin
 }
 
@@ -41,6 +43,6 @@ fn create_bin_dir() -> FsNode {
 pub fn mount() {
     let bin = create_bin_dir();
     crate::fs::mount_root(vec![Box::new(bin)]);
-    crate::println!("initrd: mounted /bin ({} files)", 11);
+    crate::println!("initrd: mounted /bin ({} files)", 12);
 }
 

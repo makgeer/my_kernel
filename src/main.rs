@@ -6,6 +6,8 @@
 extern crate alloc;
 
 mod video;
+mod usercopy;
+mod syscall;
 mod interrupts;
 mod scheduler;
 mod tasks;

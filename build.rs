@@ -67,8 +67,8 @@ fn build_user_programs(manifest_dir: &Path) {
         // ядро применяет W^X, поэтому код (R E) и данные (RW) должны
         // быть отдельными PT_LOAD-сегментами.
         let ld_script_name = match name.as_str() {
-            "syscall_test" | "ipc_receiver" | "arrow_test" | "sysinfo"
-            | "keyboardd" | "seriald" => "syscall_test.ld",
+            "syscall_test" | "syscall_full" | "ipc_receiver" | "arrow_test"
+            | "sysinfo" | "keyboardd" | "seriald" => "syscall_test.ld",
             _ => "hello.ld",
         };
         let ld_script = dir.join(ld_script_name);

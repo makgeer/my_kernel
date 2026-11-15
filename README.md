@@ -30,18 +30,46 @@
 - **Безопасные syscalls**: `copy_from_user` / `copy_to_user` + `user_range_valid`
 
 ### Системные вызовы (int 0x80, DPL=3)
+
+Диспетчер — `src/syscall/mod.rs`: 6 аргументов (rdi, rsi, rdx, r10, r8, r9),
+Linux-совместимые номера, возврат `-errno` при ошибке. Подмодули:
+`fd` (таблица дескрипторов), `fs`, `mem`, `proc`, `time`, `ioctl`, `console`.
+
 | № | Имя | Назначение |
 |---|-----|-----------|
-| 0 | `read` | Блокирующее чтение из stdin (PS/2 + COM1) |
-| 1 | `write` | Вывод строки в консоль (через `copy_from_user`) |
-| 24 | `yield` | Добровольная передача кванта планировщику |
+| 0 | `read` | Чтение из fd (stdin блокирующее, VFS) |
+| 1 | `write` | Запись в fd (stdout, VFS) |
+| 2 | `open` | Открыть файл/каталог VFS, `/dev/fb0` |
+| 3 | `close` | Закрыть дескриптор |
+| 4 | `stat` | Метаданные файла по пути |
+| 5 | `fstat` | Метаданные по дескриптору |
+| 8 | `lseek` | Смещение в открытом файле |
+| 9 | `mmap` | Анонимная память и framebuffer |
+| 11 | `munmap` | Снять маппинг |
+| 12 | `brk` | Расширение/сжатие heap процесса |
+| 16 | `ioctl` | `TIOCGWINSZ`, `FBIOGET_VSCREENINFO/FSCREENINFO` |
+| 17/18 | `pread64`/`pwrite64` | Позиционные чтение/запись |
+| 24 | `yield` | Добровольная передача кванта |
+| 35 | `nanosleep` | Сон процесса (будильник планировщика) |
 | 39 | `getpid` | PID текущего процесса |
-| 40 | `ipc_send` | Отправка сообщения процессу по PID (блокирующая при полном ящике) |
+| 40 | `ipc_send` | Отправка сообщения процессу по PID |
 | 41 | `ipc_recv` | Приём сообщения (блокирующий) |
-| 42 | `irq_wait` | Ожидание аппаратного прерывания (user-space драйверы) |
-| 43 | `io_in` | Чтение порта ввода-вывода (белый список + capability) |
-| 44 | `irq_claim` | Захват IRQ драйвером (только свободного) |
-| 60 | `exit` | Завершение процесса |
+| 42 | `irq_wait` | Ожидание аппаратного прерывания |
+| 43 | `io_in` | Чтение порта ввода-вывода (белый список) |
+| 44 | `irq_claim` | Захват IRQ драйвером |
+| 60 | `exit` | Завершение процесса с кодом |
+| 61 | `wait4` | Ожидание ребёнка и его exit-кода |
+| 62 | `kill` | Завершить процесс по PID |
+| 63 | `uname` | Имя/версия системы |
+| 78/217 | `getdents`/`getdents64` | Чтение каталога |
+| 79/80 | `getcwd`/`chdir` | Текущий каталог |
+| 102/104/110/186 | `getuid`/`getgid`/`getppid`/`gettid` | Идентификаторы |
+| 201 | `time` | Секунды с загрузки |
+| 228 | `clock_gettime` | Монотонное время, наносекунды |
+| 257 | `openat` | `open` относительно каталога |
+| 262 | `newfstatat` | `stat` относительно каталога |
+| 318 | `getrandom` | Псевдослучайные байты |
+| 1000 | `spawn` | Собственный вызов Malinka: запуск ELF из VFS |
 
 ### Планировщик и IPC
 - **Вытесняющий round-robin**: до 16 процессов, квант 5 тиков PIT (100 Гц)
@@ -135,7 +163,8 @@ malinka/
 ├── bochsrc.bxrc             — конфигурация Bochs (nogui + COM1 socket)
 ├── bochsrc-gui.bxrc         — конфигурация Bochs (X11 + VBE, COM1 в файл)
 ├── tools/
-│   └── probe_fb.py          — запуск Bochs без GUI + сбор serial-лога (диагностика fb)
+│   ├── probe_fb.py          — запуск Bochs без GUI + сбор serial-лога (диагностика fb)
+│   └── probe_syscall.py     — headless-прогон сквозного теста syscall (syscall_full.elf)
 ├── iso/                     — файлы для ISO (kernel.elf, limine.conf, limine-bios.*)
 ├── limine-binary/           — исходные бинарники Limine
 ├── user_programs/           — пользовательские программы (ring 3)
@@ -148,6 +177,7 @@ malinka/
 │   ├── sysinfo.asm          — тест getpid (#39) и yield (#24)
 │   ├── keyboardd.asm        — user-space драйвер PS/2 (IRQ1 → IPC PID 0)
 │   ├── seriald.asm          — user-space драйвер COM1 (IRQ4 → IPC PID 0)
+│   ├── syscall_full.asm     — сквозной тест полного стека syscall (open/read/mmap/brk)
 │   ├── hello.ld             — линкер-скрипт (база 0x400000000000)
 │   └── syscall_test.ld      — линкер-скрипт с двумя PT_LOAD
 ├── arhiv/                   — архив неиспользуемых файлов (.bak, устаревшие скрипты)
@@ -163,7 +193,18 @@ malinka/
     ├── serial.rs            — драйвер UART 16550 (COM1): init, write, read, IRQ4
     ├── limine_fb.rs         — запросы Limine: FramebufferRequest, HhdmRequest
     ├── gdt.rs               — GDT + TSS + IST, kernel_panic
-    ├── interrupts.rs        — IDT, PIC, syscall handler, copy_from/to_user, page_fault
+    ├── interrupts.rs        — IDT, PIC, IRET-фрейм, page_fault, syscall_entry
+    ├── usercopy.rs          — copy_from_user / copy_to_user / user_range_valid
+    ├── syscall/
+    │   ├── mod.rs           — диспетчер, SyscallArgs (6 арг.), SyscallContext
+    │   ├── errno.rs         — коды ошибок
+    │   ├── fd.rs            — таблица файловых дескрипторов процесса
+    │   ├── console.rs       — консольный ввод/вывод
+    │   ├── fs.rs            — файловые вызовы поверх VFS
+    │   ├── mem.rs           — mmap / munmap / brk
+    │   ├── proc.rs          — процессы, IPC, IRQ, spawn/wait/kill
+    │   ├── time.rs          — clock_gettime / nanosleep / uname / getrandom
+    │   └── ioctl.rs         — TIOCGWINSZ и framebuffer-ioctl
     ├── scheduler.rs         — демо-задачи для команды tasks (кооперативный проход)
     ├── process_manager.rs   — вытесняющий round-robin, IPC-почтовые ящики, ps/kill
     ├── tasks.rs             — демо-задачи: task_hello, task_counter
@@ -341,7 +382,7 @@ python3 tools/probe_fb.py --serial-only   # Bochs nogui + COM1 socket
 - **IDT**: breakpoint (#3), double_fault (#DF, IST 1), page_fault (#PF), timer (IRQ0, IST 2), keyboard (IRQ1, IST 3), syscall (int 0x80, DPL=3)
 - **IST-стеки**: `DOUBLE_FAULT_STACK` (16 КБ), `TIMER_STACK` (8 КБ), `KEYBOARD_STACK` (8 КБ)
 - **#PF handler**: диагностика (CR2, RIP, CS/SS, RFLAGS); при PF в user mode — kernel_panic
-- **syscall int 0x80**: asm-обёртка `syscall_entry` (naked) сохраняет все GPR → `syscall_handler_rust` (read/write/exit)
+- **syscall int 0x80**: asm-обёртка `syscall_entry` (naked) сохраняет все GPR → `syscall_handler_rust` → `syscall::dispatch` (Linux-совместимые номера, 6 аргументов, `-errno`)
 - **Клавиатура**: US-раскладка (нижний регистр), буфер `heapless::Vec<u8, 256>`
 
 ### Планировщик
@@ -361,7 +402,8 @@ Ready-процесс. Внутри ring 0 вытеснение запрещен�
 - **VGA buffer (0xB8000)** мапится в user P4 отдельно — обработчики прерываний при активной user CR3 вызывают `println!`
 - **Двухэтапный переход**: `run_process → iretq → user_mode_entry → CR3::write(user P4) → iretq → ring 3`
 - **ELF-загрузчик**: PT_LOAD сегменты мапятся по адресам из ELF header, флаги страниц из p_flags (PF_W→WRITABLE, !PF_X→NO_EXECUTE)
-- **Безопасные syscalls**: `copy_from_user` / `copy_to_user` с проверкой валидности пользовательских адресов
+- **Безопасные syscalls**: `copy_from_user` / `copy_to_user` с проверкой валидности пользовательских адресов (`src/usercopy.rs`)
+- **User-маппинги**: `map_page` поднимает `USER_ACCESSIBLE` на всех уровнях таблиц, иначе ring 3 получает #PF при корректном PTE
 
 ### Ключевые архитектурные решения
 

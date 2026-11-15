@@ -963,3 +963,34 @@ read через block_current_and_switch(WaitKind::Stdin), а не sti; hlt в �
    - Push в origin невозможен (нет аутентификации); локальный бэкап
      /home/makgeer/Документы/malinka/my_kernel-backup.git.
 
+================================================================
+2026-11-15. ЭТАП A, ШАГ 1: ПОЛНЫЙ СТЕК СИСТЕМНЫХ ВЫЗОВОВ — ВЫПОЛНЕНО
+================================================================
+
+СДЕЛАНО:
+  1. usercopy вынесен в src/usercopy.rs (copy_from_user, copy_to_user,
+     user_range_valid, copy_cstr_from_user).
+  2. src/syscall/: диспетчер, errno, fd-таблица на процесс, console,
+     fs, mem, proc, time, ioctl. 6 аргументов (rdi/rsi/rdx/r10/r8/r9),
+     Linux-совместимые номера, возврат -errno, собственный SYS_SPAWN=1000.
+  3. Файловые вызовы: open/openat/close/read/write/stat/fstat/newfstatat/
+     lseek/getdents/getdents64/pread64/pwrite64/getcwd/chdir, /dev/fb0.
+  4. Память: mmap (анонимная + framebuffer), munmap, brk; heap
+     0x4000_0002_0000, mmap 0x5000_0000_0000, лимит 16 МБ.
+  5. Процессы: getpid/gettid/getppid/exit/spawn/wait4/kill + IPC/IRQ.
+     WaitKind: Irq, IpcRecv, IpcSend, Sleep, ConsoleIn, Child; exit-коды
+     и parent_pid; пробуждение родителя и спящих по таймеру.
+  6. ioctl/clock_gettime/nanosleep/time/uname/getrandom.
+  7. syscall_handler_rust → syscall::dispatch; legacy-обработчик удалён.
+  8. Тест user_programs/syscall_full.asm + tools/probe_syscall.py.
+     Результат в Bochs: mmap(anon) -> 0x500000000000, "SYS OK", exit(0).
+
+ИСПРАВЛЕННЫЕ ДЕФЕКТЫ:
+  - map_page не ставил USER_ACCESSIBLE на P3/P2/P1 → #PF из ring 3
+    при корректном PTE. Теперь флаг поднимается на всех уровнях.
+  - CR2 читался inline-asm с att_syntax (mov в CR2 вместо чтения) —
+    в логах был мусор 0xffffffffffffffff. Заменено на Cr2::read_raw().
+
+ДАЛЬШЕ (этап A):
+  - user-space shell/terminal поверх нового стека syscall;
+  - затем FS-сервер (ATA+btrfs+VFS в ring 3), video-сервер, XFSE.
