@@ -678,6 +678,36 @@ pub fn terminate_by_pid(pid: usize) -> bool {
     })
 }
 
+/// Есть ли в таблице процесс с указанным PID (живой или ещё не убранный).
+pub fn is_alive(pid: usize) -> bool {    interrupts::without_interrupts(|| {
+        let pm = PROCESS_MANAGER.lock();
+        pm.processes
+            .iter()
+            .flatten()
+            .any(|p| p.pid == pid && p.state != ProcessState::Terminated)
+    })
+}
+
+/// Ожидает завершения процесса из контекста ядра (shell).
+///
+/// Пока ждём, ядро не читает ввод: иначе shell и user-программа
+/// конкурировали бы за KEYBOARD_BUFFER. `set_shell_idle(true)` разрешает
+/// таймеру запускать процессы, `sti; hlt` отдаёт CPU до прерывания.
+/// Возврат из завершившегося процесса идёт через resume_idle_context —
+/// ровно в точку hlt, поэтому цикл продолжается с проверки is_alive.
+pub fn wait_process_exit(pid: usize) {
+    loop {
+        if !is_alive(pid) {
+            return;
+        }
+        set_shell_idle(true);
+        unsafe {
+            core::arch::asm!("sti", "hlt", options(nomem, nostack));
+        }
+        set_shell_idle(false);
+    }
+}
+
 /// Отмечает текущий процесс как завершённый (Terminated).
 /// Вызывается из обработчика syscall exit (int 0x80, #60).
 /// После этого слот процесса можно переиспользовать.

@@ -373,6 +373,7 @@ pub fn shell() {
                 println!("  ls         - list files in VFS (initrd)");
                 println!("  cat <file> - print file contents");
                 println!("  run <file> - load and run ELF program from VFS");
+                println!("  ush        - start user-space shell (ring 3)");
                 println!("  btrfs      - show btrfs disk status (ATA secondary)");
                 println!("  btrfs-ls [path] - list btrfs directory");
                 println!("  btrfs-cat <path> - print btrfs file contents");
@@ -1080,6 +1081,20 @@ pub fn shell() {
                         Err(e) => {
                             println!("  FAILED: {}", e);
                         }
+                    }
+                } else if cmd == "ush" {
+                    // ush — user-space shell (ring 3). Ядро запускает его
+                    // и ждёт завершения, не читая ввод: иначе shell и ush
+                    // конкурировали бы за KEYBOARD_BUFFER.
+                    match crate::process::load_program_from_fs("/bin/ush.elf") {
+                        Ok(proc) => {
+                            let pid = proc.pid;
+                            println!("Starting user shell /bin/ush.elf (PID {})...", pid);
+                            crate::process::run_process(&proc);
+                            crate::process_manager::wait_process_exit(pid);
+                            println!("user shell (PID {}) exited", pid);
+                        }
+                        Err(e) => println!("  FAILED: {}", e),
                     }
                 } else if cmd == "btrfs" {
                     // btrfs — статус btrfs-диска (ATA secondary, 0x170).

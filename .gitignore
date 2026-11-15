@@ -48,3 +48,6 @@ probe_syscall_bochs.out
 # Python-кэш (tools/)
 __pycache__/
 *.pyc
+# Артефакты tools/probe_ush.py
+probe_ush.log
+probe_ush_bochs.out

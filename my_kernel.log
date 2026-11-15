@@ -4374,3 +4374,78 @@ shell::read_line, то есть точка возврата КОРРЕКТНА.
     PID=1 exit(0)
     process PID=1 (elf) -> Terminated
   Исключений и PANIC нет.
+================================================================
+2026-11-15: ЭТАП A — USER-SPACE SHELL (RING 3)
+================================================================
+
+ЦЕЛЬ: вынести интерактивную оболочку в ring 3, оставив в ядре
+только механизмы (syscall, планировщик, память). Это первый шаг
+микроядерной модели: дальше FS-сервер, video-сервер, XFSE.
+
+НОВОЕ:
+  user/src/sys.rs   — обёртки syscall (int 0x80, 6 аргументов,
+                      возврат -errno): read/write/open/close/lseek/
+                      ioctl/getdents64/getpid/spawn/wait4/exit, winsize.
+  user/src/line.rs  — построчный редактор: backspace в середине строки,
+                      стрелки, история (8 команд), перерисовка
+                      "\r ESC[K prompt buffer".
+  user/src/lib.rs   — крейт malinka_user (no_std).
+  user/src/bin/ush.rs — user-space shell: help/echo/clear/ls/cat/run/
+                      pid/about/exit; ls = open+getdents64, cat =
+                      open+read, run = spawn(#1000)+wait4(#61).
+  user/ush.ld       — линкер-скрипт: база 0x400000000000, .text/.rodata
+                      (R E) и .data/.bss (RW) — два PT_LOAD под W^X.
+  tools/probe_ush.py — headless-сценарий проверки ush.
+
+ИЗМЕНЕНО:
+  build.rs — сборка Rust user-программ: rustc напрямую с target
+    x86_64-unknown-none; libmalinka_user.rlib + каждый bin из
+    user/src/bin/*.rs; линковка user/ush.ld. -C strip=debuginfo
+    (иначе libcore тянет .debug_* и ELF растёт 38 КБ → 650 КБ).
+    Прямой rustc не читает RUSTFLAGS cargo (там линкер-скрипт ядра).
+  fs_initrd.rs — ush.elf в /bin (13 файлов).
+  shell.rs — команда `ush`: load_program_from_fs + run_process +
+    wait_process_exit. Ядро не читает ввод во время работы ush.
+  process_manager.rs — is_alive(pid), wait_process_exit(pid):
+    set_shell_idle(true) + sti;hlt; возврат завершившегося процесса
+    идёт через resume_idle_context в ту же точку.
+
+НАЙДЕН И ИСПРАВЛЕН ДЕФЕКТ:
+  Симптом: после `run hello` из ush — #PF в ring 3 по адресу внутри
+  кода ush (0x40000000278d), err=0x14 (P=0, U=1, I/D=1), CR3 и P4
+  совпадают (0x6c000). Проверка check_mapping_in_p4 показала, что
+  страница кода отсутствует в P4 ush, хотя до spawn исполнялась.
+
+  Причина: create_elf_process (шаги 3 и 5) вызывал
+  copy_user_mapping_to_kernel(..., p4_phys нового процесса), а та
+  берёт «kernel P4» из Cr3::read(). При syscall из ring 3 CR3
+  указывает на P4 ВЫЗЫВАЮЩЕГО (ush), поэтому запись
+  kernel_p4[128] = P3(hello) попала в P4 ush. Страница 0x2000
+  исчезла из его таблиц; до поры её держал TLB.
+
+  Исправление: копирование user-маппингов в kernel P4 удалено из
+  create_process и create_elf_process. Переход в ring 3 выполняет
+  планировщик (timer_schedule_rust): CR3 переключается на P4
+  процесса ДО iretq, копии в kernel P4 не нужны. Комментарии про
+  user_mode_entry (функция давно удалена) убраны.
+
+  Побочная находка: диагностика CR2 через inline asm с att_syntax
+  (см. запись про syscall) уже была исправлена; на этот раз помогла
+  трассировка alloc_frame и check_mapping_in_p4 — после проверки
+  удалена.
+
+ПРОВЕРКА:
+  cargo check — OK.
+  ./make_iso.sh no-fb — OK.
+  python3 tools/probe_ush.py → RESULT: OK:
+    ush> help, echo hello-from-ring3, ls /bin (13 файлов),
+    run hello → "Hello from ELF user program!" + "ush: exit code 0",
+    pid → 1, exit → "user shell (PID 1) exited", возврат в kernel shell.
+  python3 tools/probe_syscall.py → RESULT: SYS OK (регресс нет).
+
+УБОРКА: copy_user_mapping_to_kernel удалена из paging.rs — её
+единственным потребителем был user_mode_entry (уже удалён), а вызов
+из syscall брал kernel P4 из Cr3::read() и затирал P4 вызывающего.
+Заодно убрана неиспользуемая PAGE_SIZE в process.rs. После уборки:
+./make_iso.sh (fb) — OK, probe_ush → RESULT: OK, probe_syscall →
+RESULT: SYS OK.

@@ -83,6 +83,32 @@ Linux-совместимые номера, возврат `-errno` при оши
 - **Idle-контекст**: shell, вытесненный таймером, продолжает работу с точки
   прерывания (без рекурсивного вызова `shell()`)
 
+### User-space shell (ring 3)
+
+`ush` — оболочка, работающая в пользовательском режиме. Написана на Rust
+(`user/src/bin/ush.rs`) поверх собственного runtime `malinka_user`
+(`user/src/lib.rs`: обёртки syscall, построчный редактор с историей).
+Команда `ush` в kernel shell запускает её и ждёт завершения, не читая
+ввод: иначе ядро и user-shell конкурировали бы за буфер клавиатуры.
+
+| Команда ush | Описание |
+|-------------|----------|
+| `help` | Список команд |
+| `echo <текст>` | Вывод текста |
+| `clear` | Очистка экрана (ANSI `ESC[2J ESC[H`) |
+| `ls [path]` | Список каталога VFS (getdents64) |
+| `cat <path>` | Вывод файла |
+| `run <program>` | `spawn("/bin/<program>.elf")` + `wait4` |
+| `pid` | PID текущего процесса |
+| `about` | Информация о Malinka |
+| `exit` | Возврат в kernel shell |
+
+Сборка: `build.rs` вызывает rustc напрямую (target `x86_64-unknown-none`),
+собирает `libmalinka_user.rlib` и каждый `user/src/bin/*.rs`, линкует
+скриптом `user/ush.ld` (два PT_LOAD: R E и RW) в `user_programs/*.elf`.
+Прямой вызов rustc не зависит от `RUSTFLAGS` cargo (там линкер-скрипт
+ядра) и не конкурирует с ним за target-dir.
+
 ### Скриптовый движок
 - **Rhai** (no_std) — выполнение скриптов прямо в ядре через команду `script "<код>"`
 - **Brush** — собственная bash-совместимая оболочка MVP: `set`/`unset`/`env`/`echo`/`help`/`exit`, подстановка `$VAR` и `$?`
@@ -114,6 +140,7 @@ Linux-совместимые номера, возврат `-errno` при оши
 | `run_elf` | Загрузка и запуск ELF64-программы |
 | `run_syscall` | Тест read/write syscalls (2 PT_LOAD сегмента) |
 | `run <file>` | Загрузка и запуск ELF из VFS (`/bin/<file>`) |
+| `ush` | Запуск user-space shell (ring 3) с ожиданием завершения |
 | `run_multi` | Запуск нескольких процессов (тест вытеснения) |
 | `test_ipc` | Тест IPC (отправитель + получатель) |
 | `keyboardd` | User-space драйвер PS/2 (IRQ1 → IPC PID 0) |
@@ -157,16 +184,25 @@ malinka/
 ├── .cargo/
 │   └── config.toml          — цель сборки x86_64-unknown-none, build-std, флаги линкера
 ├── Cargo.toml               — манифест пакета
-├── build.rs                 — NASM: boot.asm + user_programs/*.asm → *.elf
+├── build.rs                 — NASM: boot.asm + user_programs/*.asm → *.elf;
+│                              rustc: user/src/bin/*.rs → user_programs/*.elf
 ├── linker.ld                — линкер-скрипт (higher-half, секция .requests для Limine)
 ├── make_iso.sh              — сборка ISO через xorriso/genisoimage + Limine (аргумент: no-fb)
 ├── bochsrc.bxrc             — конфигурация Bochs (nogui + COM1 socket)
 ├── bochsrc-gui.bxrc         — конфигурация Bochs (X11 + VBE, COM1 в файл)
 ├── tools/
 │   ├── probe_fb.py          — запуск Bochs без GUI + сбор serial-лога (диагностика fb)
-│   └── probe_syscall.py     — headless-прогон сквозного теста syscall (syscall_full.elf)
+│   ├── probe_syscall.py     — headless-прогон сквозного теста syscall (syscall_full.elf)
+│   └── probe_ush.py         — headless-прогон user-space shell (help/echo/ls/run/exit)
 ├── iso/                     — файлы для ISO (kernel.elf, limine.conf, limine-bios.*)
 ├── limine-binary/           — исходные бинарники Limine
+├── user/                    — user-space runtime и программы на Rust
+│   ├── ush.ld               — линкер-скрипт (база 0x400000000000, два PT_LOAD)
+│   └── src/
+│       ├── lib.rs           — крейт malinka_user (no_std)
+│       ├── sys.rs           — обёртки syscall (int 0x80, 6 аргументов)
+│       ├── line.rs          — построчный редактор: backspace, стрелки, история
+│       └── bin/ush.rs       — user-space shell (ring 3)
 ├── user_programs/           — пользовательские программы (ring 3)
 │   ├── init.asm             — первая user-программа (write + exit), запускается ядром
 │   ├── hello.asm            — тестовая программа: write() + exit()
@@ -178,6 +214,7 @@ malinka/
 │   ├── keyboardd.asm        — user-space драйвер PS/2 (IRQ1 → IPC PID 0)
 │   ├── seriald.asm          — user-space драйвер COM1 (IRQ4 → IPC PID 0)
 │   ├── syscall_full.asm     — сквозной тест полного стека syscall (open/read/mmap/brk)
+│   ├── ush.elf              — user-space shell (собирается из user/src/bin/ush.rs)
 │   ├── hello.ld             — линкер-скрипт (база 0x400000000000)
 │   └── syscall_test.ld      — линкер-скрипт с двумя PT_LOAD
 ├── arhiv/                   — архив неиспользуемых файлов (.bak, устаревшие скрипты)
@@ -260,8 +297,9 @@ cargo build --release
 ./make_iso.sh no-fb
 ```
 
-Пользовательские ELF-программы (`user_programs/*.asm`) собираются
-автоматически в `build.rs` перед компиляцией ядра (NASM + GNU ld).
+Пользовательские ELF-программы собираются автоматически в `build.rs`
+перед компиляцией ядра: `user_programs/*.asm` — NASM + GNU ld,
+`user/src/bin/*.rs` — rustc (target `x86_64-unknown-none`) + `user/ush.ld`.
 Отдельные скрипты запускать не нужно: `cargo build` и `make_iso.sh`
 всегда получают актуальные `.elf`.
 
@@ -400,10 +438,12 @@ Ready-процесс. Внутри ring 0 вытеснение запрещен�
 
 - **create_user_p4** копирует ТОЛЬКО higher-half (P4[256-511]) — копирование всего kernel P4 ломало ring 3
 - **VGA buffer (0xB8000)** мапится в user P4 отдельно — обработчики прерываний при активной user CR3 вызывают `println!`
-- **Двухэтапный переход**: `run_process → iretq → user_mode_entry → CR3::write(user P4) → iretq → ring 3`
+- **Переход в ring 3**: планировщик (`timer_schedule_rust`) переключает CR3 на P4 процесса до `iretq`
 - **ELF-загрузчик**: PT_LOAD сегменты мапятся по адресам из ELF header, флаги страниц из p_flags (PF_W→WRITABLE, !PF_X→NO_EXECUTE)
 - **Безопасные syscalls**: `copy_from_user` / `copy_to_user` с проверкой валидности пользовательских адресов (`src/usercopy.rs`)
 - **User-маппинги**: `map_page` поднимает `USER_ACCESSIBLE` на всех уровнях таблиц, иначе ring 3 получает #PF при корректном PTE
+- **Никаких копий user-маппингов в kernel P4**: `Cr3::read()` внутри syscall возвращает P4 ВЫЗЫВАЮЩЕГО процесса,
+  поэтому `copy_user_mapping_to_kernel` из syscall (spawn) записывала P4-запись нового процесса в P4 текущего и ломала его код
 
 ### Ключевые архитектурные решения
 

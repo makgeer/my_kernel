@@ -15,7 +15,6 @@ use x86_64::registers::control::{Cr3, Cr3Flags};
 use crate::pmm;
 use crate::paging;
 use crate::println;
-use crate::paging::copy_user_mapping_to_kernel;
 
 /// Базовый виртуальный адрес для пользовательского кода.
 /// Lower-half (бит 47 = 0) — пользовательское пространство.
@@ -36,8 +35,6 @@ pub const STACK_GUARD_PAGES: usize = 1;
 /// который пишет в VGA. Мапится с U/S=0 — ring 3 доступа не получит
 /// (U/S проверяется на уровне P1, где стоит только PRESENT|WRITABLE).
 pub const VGA_BUFFER_ADDR: u64 = 0xB8000;
-
-const PAGE_SIZE: u64 = 4096;
 
 /// Структура процесса.
 #[derive(Clone, Copy)]
@@ -143,29 +140,14 @@ pub fn create_process(code: &[u8], entry_offset: u64) -> Result<Process, &'stati
 
     let entry_point = USER_CODE_BASE + entry_offset;
 
-    // Маппим user-код и стек в kernel P4 (copy_user_mapping_to_kernel).
-    // Это нужно для двухэтапного перехода в ring 3: второй iretq в user_mode_entry
-    // читает IRET-фрейм со стека и fetch-ит инструкцию по RIP с kernel CR3
-    // (до переключения на user P4). Без этого маппинга instruction fetch
-    // по user-адресу → #PF → DOUBLE FAULT. После iretq CPU переключит CR3
-    // на user P4, и будут использованы user-таблицы.
-    for i in 0..code_pages {
-        let virt = USER_CODE_BASE + (i as u64) * 4096;
-        // Для kernel P4: PRESENT | USER_ACCESSIBLE (без WRITABLE для кода)
-        let kflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        if let Err(e) = copy_user_mapping_to_kernel(virt, p4_phys, kflags) {
-            println!("  WARNING: copy_mapping(code[{}]) failed: {}", i, e);
-        }
-    }
-
-    // Маппинг user стека в kernel P4: PRESENT | USER_ACCESSIBLE | WRITABLE
-    for i in 0..stack_pages {
-        let virt = USER_STACK_TOP - ((i + 1) as u64) * 4096;
-        let kflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE;
-        if let Err(e) = copy_user_mapping_to_kernel(virt, p4_phys, kflags) {
-            println!("  WARNING: copy_mapping(stack[{}]) failed: {}", i, e);
-        }
-    }
+    // Копирование user-маппингов в kernel P4 не нужно: переход в ring 3
+    // выполняет планировщик (timer_schedule_rust) — он переключает CR3
+    // на P4 процесса ДО iretq. Раньше здесь копировались P4-записи для
+    // user_mode_entry, но эта функция удалена.
+    //
+    // ВАЖНО: copy_user_mapping_to_kernel нельзя вызывать из syscall:
+    // Cr3::read() там возвращает P4 ТЕКУЩЕГО процесса, и запись уходит
+    // не в kernel P4, а в user P4 вызывающего — его маппинги ломаются.
 
     println!(
         "Process created: P4=0x{:016x}, entry=0x{:016x}, stack_top=0x{:016x}",
@@ -211,22 +193,12 @@ pub fn create_elf_process(elf_bytes: &[u8]) -> Result<Process, &'static str> {
     // 2. Загружаем сегменты ELF в адресное пространство процесса
     let load_result = crate::elf::load_elf(elf_bytes, p4_phys)?;
 
-    // 3. Маппим ELF-сегменты и стек в kernel P4 (для iretq fetch в user_mode_entry)
-    for &(seg_virt, seg_memsz) in &load_result.segments {
-        let seg_page_start = seg_virt & !(PAGE_SIZE - 1);
-        let seg_page_end = (seg_virt + seg_memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let mut page = seg_page_start;
-        while page < seg_page_end {
-            // Используем USER_ACCESSIBLE + WRITABLE для всех ELF-страниц
-            let kflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE;
-            if let Err(e) = copy_user_mapping_to_kernel(page, p4_phys, kflags) {
-                println!("  WARNING: copy_mapping(elf page 0x{:x}) failed: {}", page, e);
-            }
-            page += PAGE_SIZE;
-        }
-    }
+    // Копирование ELF-страниц в kernel P4 не требуется: CR3 переключается
+    // планировщиком до iretq (см. комментарий в create_process). Вызов
+    // copy_user_mapping_to_kernel из syscall испортил бы P4 вызывающего
+    // процесса: Cr3::read() возвращает его user P4, а не kernel P4.
 
-    // 4. Выделяем и мапим стек (растёт вниз от USER_STACK_TOP).
+    // 3. Выделяем и мапим стек (растёт вниз от USER_STACK_TOP).
     // Guard page сверху (USER_STACK_TOP) — не мапим: при переполнении → #PF.
     // Guard page снизу — не мапим.
     let stack_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
@@ -245,15 +217,6 @@ pub fn create_elf_process(elf_bytes: &[u8]) -> Result<Process, &'static str> {
     // - Верхний: USER_STACK_TOP (не мапим)
     // - Нижний: USER_STACK_TOP - (stack_pages+1)*4096 (не мапим)
     // При переполнении стека → #PF → можно поймать и обработать.
-
-    // 5. Маппим стек в kernel P4
-    for i in 0..stack_pages {
-        let virt = USER_STACK_TOP - ((i + 1) as u64) * 4096;
-        let kflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE;
-        if let Err(e) = copy_user_mapping_to_kernel(virt, p4_phys, kflags) {
-            println!("  WARNING: copy_mapping(stack[{}]) failed: {}", i, e);
-        }
-    }
 
     println!(
         "ELF process created: P4=0x{:016x}, entry=0x{:016x}, stack_top=0x{:016x}",

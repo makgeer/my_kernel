@@ -994,3 +994,63 @@ read через block_current_and_switch(WaitKind::Stdin), а не sti; hlt в �
 ДАЛЬШЕ (этап A):
   - user-space shell/terminal поверх нового стека syscall;
   - затем FS-сервер (ATA+btrfs+VFS в ring 3), video-сервер, XFSE.
+================================================================
+2026-11-15. ЭТАП A, ШАГ 2: USER-SPACE SHELL (RING 3) — ВЫПОЛНЕНО
+================================================================
+
+СДЕЛАНО:
+  1. user/ — user-space runtime на Rust (no_std, без alloc):
+     - src/sys.rs  — обёртки syscall: read/write/open/close/lseek/
+       ioctl/getdents64/getpid/spawn/wait4/exit (int 0x80, 6 аргументов);
+     - src/line.rs — построчный редактор: backspace в середине строки,
+       стрелки влево/вправо, история на 8 команд, перерисовка через
+       \r + ESC[K + prompt + буфер;
+     - ush.ld      — линкер-скрипт (база 0x400000000000, два PT_LOAD: R E и RW).
+  2. build.rs: rustc напрямую (target x86_64-unknown-none) собирает
+     libmalinka_user.rlib и user/src/bin/*.rs → user_programs/*.elf.
+     Прямой вызов не зависит от RUSTFLAGS cargo и не конкурирует
+     за target-dir. -C strip=debuginfo: 650 КБ → 38 КБ.
+  3. user/src/bin/ush.rs — shell: help/echo/clear/ls/cat/run/pid/about/exit;
+     ls через open+getdents64, cat через open+read, run через spawn+wait4
+     (внешние программы из /bin, exit-код в старших 8 битах статуса).
+  4. fs_initrd: ush.elf зарегистрирован в /bin (13 файлов).
+  5. kernel shell: команда `ush` — load_program_from_fs + run_process +
+     wait_process_exit(pid). Ядро не читает ввод, пока ush работает
+     (иначе конкуренция за KEYBOARD_BUFFER).
+  6. process_manager: is_alive(pid), wait_process_exit(pid)
+     (set_shell_idle + sti;hlt; возврат из exit идёт через IDLE_CTX).
+  7. tools/probe_ush.py — headless-сценарий: ush → help → echo → ls /bin →
+     run hello → pid → exit.
+
+НАЙДЕН И ИСПРАВЛЕН ДЕФЕКТ (критический):
+  После `run hello` из ush падал #PF по адресу внутри кода ush
+  (err=0x14, P=0). Причина: create_elf_process вызывал
+  copy_user_mapping_to_kernel для сегментов и стека нового процесса.
+  Эта функция берёт «kernel P4» из Cr3::read(), но при syscall из
+  ring 3 CR3 указывает на P4 ВЫЗЫВАЮЩЕГО процесса (ush). В результате
+  P4 ush[128] перезаписывалась на P3-таблицу hello, где замаплена
+  только первая страница кода. До поры ush спасал TLB; первая
+  страница кода вне TLB дала #PF.
+  ИСПРАВЛЕНО: копирование user-маппингов в kernel P4 удалено из
+  create_process и create_elf_process (шаги 3 и 5). Переход в ring 3
+  выполняет планировщик, который переключает CR3 на P4 процесса
+  до iretq — копии в kernel P4 не нужны.
+  Побочно: диагностика показала, что старый комментарий про
+  user_mode_entry устарел (функции нет).
+
+ПРОВЕРКА (Bochs nogui, ./make_iso.sh no-fb):
+  python3 tools/probe_ush.py → RESULT: OK
+  - ush: help, echo hello-from-ring3, ls /bin (13 файлов),
+    run hello → "Hello from ELF user program!", "ush: exit code 0",
+    pid → 1, exit → "user shell (PID 1) exited" и возврат в kernel shell;
+  - регресс: python3 tools/probe_syscall.py → RESULT: SYS OK.
+
+УБОРКА ПОСЛЕ ДЕФЕКТА:
+  copy_user_mapping_to_kernel удалена из paging.rs: её единственным
+  потребителем был двухэтапный переход через user_mode_entry, а вызов
+  из syscall ломал P4 вызывающего (Cr3::read() != kernel P4).
+  Вместе с ней ушла неиспользуемая константа PAGE_SIZE в process.rs.
+  Пересборка ./make_iso.sh (fb) и повторные probe_ush/probe_syscall — OK.
+
+ДАЛЬШЕ (этап A): терминальные удобства (TIOCGWINSZ уже есть),
+  затем FS-сервер (ATA+btrfs+VFS в ring 3), video-сервер, XFSE.
