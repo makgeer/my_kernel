@@ -112,6 +112,22 @@ Malinka поддерживает выполнение пользовательс
 | 44 | `irq_claim` | Захват IRQ драйвером (только свободного) |
 | 60 | `exit` | Завершение процесса |
 
+Дополнительные syscalls (полный список — `src/syscall/mod.rs`):
+`open`(2), `close`(3), `stat`(4), `fstat`(5), `lseek`(8),
+`mmap`(9), `munmap`(11), `brk`(12), `ioctl`(16), `poll`(7),
+`pread64`(17), `pwrite64`(18), `nanosleep`(35), `fork`(57),
+`execve`(59), `wait4`(61), `kill`(62), `uname`(63),
+`getdents`(78), `getdents64`(217), `clock_gettime`(228),
+`openat`(257), `newfstatat`(262), `getrandom`(318),
+`spawn`(1000).
+
+#### Ограничение `poll` (7)
+
+Реализован как select-заглушка: `timeout == 0` — неблокирующий
+опрос (проверка `console::has_input()` для fd 0).
+При `timeout != 0` — `-ENOSYS`. Блокирующий poll требует
+`WaitKind::Poll` и разбудки по таймеру (этап E).
+
 Аргументы syscalls копируются из пользовательского пространства безопасно: copy_from_user / copy_to_user + user_range_valid.
 
 5. Система сборки и запуска

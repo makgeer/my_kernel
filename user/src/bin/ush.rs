@@ -2,17 +2,49 @@
 //!
 //! Читает строки с stdin (fd 0), разбирает команды и либо выполняет
 //! встроенные, либо запускает ELF из /bin через spawn (#1000) и ждёт
-//! завершения через wait4 (#61). Ядро в это время не читает ввод:
+//! завершения через wait4 (#61) с WNOHANG, параллельно опрашивая stdin
+//! через poll (#7) — так работают Ctrl+C (прервать ребёнка) и Ctrl+D
+//! (выход на пустой строке). Ядро в это время не читает ввод:
 //! kernel shell ждёт завершения ush.
 
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use core::panic::PanicInfo;
 use malinka_user::line::LineEditor;
 use malinka_user::sys;
+use malinka_user::usr_alloc::UserAllocator;
+
+/// Глобальный аллокатор heap процесса (см. `user/src/usr_alloc.rs`).
+/// Объявляется именно здесь, в бинарнике, а не в rlib.
+#[global_allocator]
+static GLOBAL: UserAllocator = UserAllocator;
 
 const PROMPT: &str = "ush> ";
+
+/// Текущий рабочий каталог. Хранится в shell, не в ядре
+/// (sys_getcwd в ядре всегда возвращает "/", cwd per-process не реализован).
+/// Инициализируется корнем; cd меняет его.
+static mut CWD: [u8; 256] = [0u8; 256];
+static mut CWD_LEN: usize = 1; // "/"
+
+/// Возвращает текущий рабочий каталог как &str.
+fn cwd() -> &'static str {
+    unsafe {
+        core::str::from_utf8(&CWD[..CWD_LEN]).unwrap_or("/")
+    }
+}
+
+/// Устанавливает рабочий каталог.
+fn set_cwd(path: &str) {
+    unsafe {
+        let n = path.len().min(CWD.len() - 1);
+        CWD[..n].copy_from_slice(&path.as_bytes()[..n]);
+        CWD_LEN = n;
+    }
+}
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -24,15 +56,19 @@ fn panic(_info: &PanicInfo) -> ! {
 pub extern "C" fn _start() -> ! {
     sys::write_str("\nMalinka user shell (ring 3)\n");
     sys::write_str("Type 'help' for commands, 'exit' to return to kernel\n");
+    set_cwd("/");
 
     let mut editor = LineEditor::new(PROMPT);
+    let mut line_buf = [0u8; 128];
     while let Some(len) = editor.read_line() {
-        run(editor.line(len));
+        let n = editor.line_copy(len, &mut line_buf);
+        let line = core::str::from_utf8(&line_buf[..n]).unwrap_or("");
+        run(line, &mut editor);
     }
     sys::exit(0)
 }
 
-fn run(line: &str) {
+fn run(line: &str, editor: &mut LineEditor) {
     let line = line.trim();
     if line.is_empty() {
         return;
@@ -50,9 +86,21 @@ fn run(line: &str) {
         }
         "clear" => sys::write_str("\x1b[2J\x1b[H"),
         "about" => about(),
-        "ls" => ls(if args.is_empty() { "/" } else { args }),
-        "cat" => cat(args),
-        "run" => run_program(args),
+        "cd" => cd(args),
+        "pwd" => pwd(),
+        "ls" => {
+            let mut buf = [0u8; 256];
+            ls(if args.is_empty() { cwd() } else { resolve_path(args, &mut buf) });
+        }
+        "cat" => {
+            let mut buf = [0u8; 256];
+            cat(resolve_path(args, &mut buf));
+        }
+        // run НЕ использует resolve_path: program_path внутри сам
+        // добавляет /bin/ prefix и .elf к относительным именам.
+        "run" => {
+            run_program(args, editor);
+        }
         "pid" => {
             print_num(sys::getpid());
             sys::write_str("\n");
@@ -74,18 +122,85 @@ fn help() {
     sys::write_str("  help            this help\n");
     sys::write_str("  echo <text>     print text\n");
     sys::write_str("  clear           clear the screen\n");
+    sys::write_str("  cd <path>       change directory\n");
+    sys::write_str("  pwd             print working directory\n");
     sys::write_str("  ls [path]       list VFS directory\n");
     sys::write_str("  cat <path>      print file contents\n");
     sys::write_str("  run <program>   run /bin/<program>.elf and wait\n");
     sys::write_str("  pid             current PID\n");
     sys::write_str("  about           about Malinka\n");
     sys::write_str("  exit            return to kernel shell\n");
+    sys::write_str("Ctrl+C cancels a line / kills the running program,\n");
+    sys::write_str("Ctrl+D on an empty line exits.\n");
 }
 
 fn about() {
     sys::write_str("Malinka user shell v0.1\n");
     sys::write_str("Ring 3 process; syscalls via int 0x80\n");
     sys::write_str("Built with the user-space Rust runtime\n");
+}
+
+/// cd <path> — сменить рабочий каталог.
+fn cd(path: &str) {
+    if path.is_empty() {
+        sys::write_str("ush: cd: usage: cd <path>\n");
+        return;
+    }
+    // Проверяем, что каталог существует (open + getdents).
+    let mut buf = [0u8; 256];
+    let resolved = resolve_path(path, &mut buf);
+    let fd = sys::open(resolved, sys::O_RDONLY);
+    if fd < 0 {
+        errno("cd", fd);
+        return;
+    }
+    // Проверяем, что это каталог (getdents должен вернуть данные).
+    let mut tmp = [0u8; 512];
+    let n = sys::getdents64(fd, &mut tmp);
+    sys::close(fd);
+    if n < 0 {
+        errno("cd", n);
+        return;
+    }
+    set_cwd(resolved);
+}
+
+/// pwd — вывести текущий рабочий каталог.
+fn pwd() {
+    sys::write_str(cwd());
+    sys::write_str("\n");
+}
+
+/// resolve_path(path, out) — резолвит относительный путь от cwd.
+///
+/// Если path начинается с '/' — копирует как есть.
+/// Иначе prepend cwd + "/". Возвращает &str из out.
+fn resolve_path<'a>(path: &str, out: &'a mut [u8; 256]) -> &'a str {
+    if path.is_empty() {
+        return cwd();
+    }
+    let bytes = path.as_bytes();
+    if bytes[0] == b'/' {
+        let n = path.len().min(out.len() - 1);
+        out[..n].copy_from_slice(&bytes[..n]);
+        return core::str::from_utf8(&out[..n]).unwrap_or("/");
+    }
+    // Относительный путь: cwd + "/" + path.
+    let cwd_str = cwd();
+    let mut n = 0usize;
+    if cwd_str != "/" {
+        let cb = cwd_str.as_bytes();
+        n = cb.len().min(out.len() - 1);
+        out[..n].copy_from_slice(&cb[..n]);
+    }
+    if n + 1 < out.len() {
+        out[n] = b'/';
+        n += 1;
+    }
+    let take = path.len().min(out.len() - n - 1);
+    out[n..n + take].copy_from_slice(&bytes[..take]);
+    n += take;
+    core::str::from_utf8(&out[..n]).unwrap_or("/")
 }
 
 fn print_num(mut v: i64) {
@@ -207,7 +322,84 @@ fn program_path<'a>(name: &str, out: &'a mut [u8; 96]) -> Option<&'a str> {
     core::str::from_utf8(&out[..n]).ok()
 }
 
-fn run_program(name: &str) {
+/// Результат ожидания ребёнка.
+enum ChildOutcome {
+    /// Ребёнок завершился сам; в поле — wait-статус.
+    Exited(i32),
+    /// Ребёнок убит по Ctrl+C.
+    Interrupted,
+    /// Ребёнок уже завершён и его статус забран (wait4 вернул -ECHILD).
+    /// Это не ошибка — ребёнок просто не ждал завершения.
+    Gone,
+    /// Ошибка syscall (код -errno, включая EPERM и т.п.).
+    Failed(i64),
+}
+
+/// Ожидает завершения ребёнка, параллельно следя за stdin.
+///
+/// Каждой итерацией: опрос stdin (`poll`, timeout=0) -> неблокирующий
+/// `wait4(WNOHANG)` -> `yield`, чтобы не морить голодом планировщик.
+///
+/// ОГРАНИЧЕНИЕ: чтобы увидеть Ctrl+C, shell вынужден читать stdin,
+/// пока ребёнок запущен. Байты, введённые в этот момент и не являющиеся
+/// Ctrl+C, теряются — интерактивным детям (читающим stdin) в это время
+/// ввод не дойдёт. Сигналов в ядре нет, поэтому перехват 0x03 делает
+/// сам shell. Все текущие программы в /bin stdin не читают.
+/// Ожидание ребёнка с параллельным контролем stdin.
+///
+/// Цикл: poll(stdin, timeout=0) -> wait4(WNOHANG) -> yield. Так shell
+/// не теряет управление: Ctrl+C прерывает ребёнка, а завершение
+/// ребёнка обнаруживается без блокировки.
+///
+/// Байты, не являющиеся Ctrl+C, возвращаются редактору через
+/// `push_unread` — набранное пользователем не теряется.
+///
+/// Гонка (задокументирована в README): между poll и read другой
+/// процесс может забрать байт, тогда read() заблокируется до
+/// следующего нажатия. Это задерживает реакцию на Ctrl+C, но не
+/// вешает систему: следующий символ разбудит чтение.
+fn wait_child(pid: i64, editor: &mut LineEditor) -> ChildOutcome {
+    let mut status: i32 = 0;
+    loop {
+        if sys::stdin_ready() {
+            let mut buf = [0u8; 64];
+            let n = sys::read(0, &mut buf);
+            if n > 0 {
+                let bytes = &buf[..n as usize];
+                if bytes.contains(&0x03) {
+                    // Байты до Ctrl+C не возвращаем: ^C отбрасывает
+                    // строку целиком (как в POSIX-shell).
+                    sys::write_str("^C\n");
+                    if sys::kill(pid) < 0 {
+                        // Ребёнок уже завершился сам.
+                        break;
+                    }
+                    // Забираем статус, чтобы не оставлять exit_pending.
+                    sys::wait4(pid, &mut status, sys::WNOHANG);
+                    return ChildOutcome::Interrupted;
+                }
+                editor.push_unread(bytes);
+            }
+        }
+
+        match sys::wait4(pid, &mut status, sys::WNOHANG) {
+            r if r == pid => return ChildOutcome::Exited(status),
+            // -ECHILD: ребёнок уже завершён и его статус забран другим
+            // вызовом wait4 (например, после kill). Это не ошибка.
+            r if r == -sys::ECHILD => return ChildOutcome::Gone,
+            r if r < 0 => return ChildOutcome::Failed(r),
+            // 0 — ребёнок жив, идём дальше.
+            _ => sys::yield_now(),
+        }
+    }
+
+    match sys::wait4(pid, &mut status, sys::WNOHANG) {
+        r if r == pid => ChildOutcome::Exited(status),
+        _ => ChildOutcome::Interrupted,
+    }
+}
+
+fn run_program(name: &str, editor: &mut LineEditor) {
     if name.is_empty() {
         sys::write_str("usage: run <program>\n");
         return;
@@ -231,13 +423,14 @@ fn run_program(name: &str) {
         return;
     }
 
-    let mut status: i32 = 0;
-    let r = sys::wait4(pid, &mut status);
-    if r < 0 {
-        errno("wait4", r);
-        return;
+    match wait_child(pid, editor) {
+        ChildOutcome::Exited(status) => {
+            sys::write_str("ush: exit code ");
+            print_num(((status >> 8) & 0xff) as i64);
+            sys::write_str("\n");
+        }
+        ChildOutcome::Interrupted => sys::write_str("ush: interrupted\n"),
+        ChildOutcome::Gone => {}
+        ChildOutcome::Failed(code) => errno("wait4", code),
     }
-    sys::write_str("ush: exit code ");
-    print_num(((status >> 8) & 0xff) as i64);
-    sys::write_str("\n");
 }

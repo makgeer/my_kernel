@@ -17,6 +17,7 @@ pub mod fd;
 pub mod fs;
 pub mod ioctl;
 pub mod mem;
+pub mod poll;
 pub mod proc;
 pub mod time;
 
@@ -37,6 +38,7 @@ pub const SYS_MMAP: u64 = 9;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_BRK: u64 = 12;
 pub const SYS_IOCTL: u64 = 16;
+pub const SYS_POLL: u64 = 7;
 pub const SYS_PREAD64: u64 = 17;
 pub const SYS_PWRITE64: u64 = 18;
 pub const SYS_YIELD: u64 = 24;
@@ -240,6 +242,7 @@ pub fn dispatch(ctx: &mut SyscallContext) {
         SYS_IO_IN => proc::sys_io_in(ctx),
 
         SYS_IOCTL => ioctl::sys_ioctl(ctx),
+        SYS_POLL => poll::sys_poll(ctx),
         SYS_CLOCK_GETTIME => time::sys_clock_gettime(ctx),
         SYS_NANOSLEEP => time::sys_nanosleep(ctx),
         SYS_TIME => time::sys_time(ctx),

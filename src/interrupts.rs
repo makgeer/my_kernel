@@ -667,7 +667,13 @@ pub struct SyscallRegisters {
 // Layout SyscallRegisters обязан совпадать со стеком после 15 push в
 // syscall_entry: 15 * 8 = 120 байт. Иначе syscall_handler_rust читает
 // регистры со сдвигом, а IRET-фрейм ищется не там, где лежит.
+// size_of сам по себе не гарантирует ПОРЯДОК полей (перестановка двух
+// u64 размер не меняет), поэтому проверяются и крайние смещения:
+// r15 (последний push — наименьший адрес) и rax (первый push —
+// наибольший). Перестановка полей уронит сборку, а не уедет молча.
 const _: () = assert!(core::mem::size_of::<SyscallRegisters>() == 120);
+const _: () = assert!(core::mem::offset_of!(SyscallRegisters, r15) == 0);
+const _: () = assert!(core::mem::offset_of!(SyscallRegisters, rax) == 112);
 
 /// asm-обёртка системного вызова int 0x80.
 ///

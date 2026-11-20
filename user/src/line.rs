@@ -14,6 +14,12 @@ use crate::sys;
 
 /// Максимальная длина строки.
 pub const LINE_MAX: usize = 128;
+
+/// Байты, прочитанные «мимо» редактора (например, при опросе stdin во
+/// время ожидания ребёнка), но не относящиеся к Ctrl+C. Возвращаются в
+/// поток ввода перед следующим обращением к ядру, чтобы не терять
+/// набранное пользователем.
+const UNREAD_MAX: usize = 128;
 /// Глубина истории команд.
 const HISTORY_MAX: usize = 8;
 /// Размер буфера упреждающего чтения.
@@ -33,6 +39,10 @@ pub struct LineEditor {
     pending: [u8; PENDING_MAX],
     pending_len: usize,
     pending_pos: usize,
+    /// Байты, прочитанные вне редактора (опрос stdin при ожидании
+    /// ребёнка). Доставляются раньше обращений к ядру.
+    unread: [u8; UNREAD_MAX],
+    unread_len: usize,
 }
 
 impl LineEditor {
@@ -49,12 +59,40 @@ impl LineEditor {
             pending: [0u8; PENDING_MAX],
             pending_len: 0,
             pending_pos: 0,
+            unread: [0u8; UNREAD_MAX],
+            unread_len: 0,
         }
+    }
+
+    /// Возвращает байты, прочитанные вне редактора, в поток ввода.
+    ///
+    /// Используется, когда опрос stdin во время ожидания ребёнка
+    /// вытащил байты, не относящиеся к управляющим последовательностям:
+    /// без этого набранное пользователем молча терялось бы.
+    /// Если буфер переполнен — лишние байты отбрасываются (ввод всё
+    /// равно уже изъят из ядра, а вешать shell из-за переполнения
+    /// нельзя).
+    pub fn push_unread(&mut self, bytes: &[u8]) {
+        let free = UNREAD_MAX - self.unread_len;
+        let n = bytes.len().min(free);
+        self.unread[self.unread_len..self.unread_len + n].copy_from_slice(&bytes[..n]);
+        self.unread_len += n;
     }
 
     /// Текущая строка (после успешного read_line).
     pub fn line(&self, len: usize) -> &str {
         core::str::from_utf8(&self.buf[..len]).unwrap_or("")
+    }
+
+    /// Копирует текущую строку в предоставленный буфер.
+    ///
+    /// Используется, когда editor должен быть передан как &mut
+    /// (например, в run_program для ожидания ребёнка), но borrow
+    /// строки (&str из line()) блокирует mutable borrow.
+    pub fn line_copy(&self, len: usize, out: &mut [u8; LINE_MAX]) -> usize {
+        let n = len.min(out.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        n
     }
 
     /// Читает порцию байт из stdin. `false` — конец ввода.
@@ -69,6 +107,13 @@ impl LineEditor {
     }
 
     fn next_byte(&mut self) -> Option<u8> {
+        // Сначала — байты, возвращённые извне (см. push_unread).
+        if self.unread_len > 0 {
+            let b = self.unread[0];
+            self.unread.copy_within(1..self.unread_len, 0);
+            self.unread_len -= 1;
+            return Some(b);
+        }
         if self.pending_pos >= self.pending_len && !self.fill() {
             return None;
         }
@@ -192,6 +237,24 @@ impl LineEditor {
                     return Some(n);
                 }
                 0x7f | 0x08 => self.backspace(),
+                // Ctrl+C: отменить набираемую строку, оставить чистый
+                // prompt. Строка не выполняется и не попадает в историю.
+                0x03 => {
+                    Self::put("^C\n");
+                    self.len = 0;
+                    self.cursor = 0;
+                    self.hist_pos = 0;
+                    Self::put(self.prompt);
+                }
+                // Ctrl+D: на пустой строке — EOF (read_line -> None,
+                // shell завершается). На непустой — игнорируется,
+                // чтобы не удалять набор случайно.
+                0x04 => {
+                    if self.len == 0 {
+                        Self::put("\n");
+                        return None;
+                    }
+                }
                 0x1b => match self.read_csi() {
                     b'A' => {
                         if self.hist_pos < self.hist_count {

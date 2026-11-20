@@ -44,6 +44,7 @@ pub extern "C" fn _start_rust() -> ! {
     // ядра попадал в последовательный порт (bochs_serial.log)
     serial::init();
 
+    // === ЭТАП 1: Ранняя инициализация (serial доступен) ===
     // Инициализируем кучу (8 МБ) — до первой аллокации.
     // Нужно для загрузки ELF, структур процессов, Box/Vec/String.
     allocator::init_heap();
@@ -62,12 +63,12 @@ pub extern "C" fn _start_rust() -> ! {
 
     // Инициализируем ATA PIO драйвер — проверяем наличие дисков.
     // Primary (0x1F0) = CD-ROM (boot), Secondary (0x170) = btrfs-диск.
-    // btrfs::mount() читает суперблок с secondary-канала.
-    // Код выделен бирюзовым цветом (правило .kodaruls п.6).
     let _ata_ok = ata::init();
     let _btrfs_ok = btrfs::mount();
 
-    println!("=== KERNEL START ===");
+    println!("\n=== KERNEL START ===");
+    println!("[BOOT] Serial initialized (COM1 @ 38400 baud)");
+    println!("[BOOT] Rust runtime, no_std, higher-half kernel");
     
     // Запрашиваем framebuffer от Limine.
     // cfg(feature = "fb"): запрос включён только при сборке с фичей fb.
@@ -218,6 +219,8 @@ pub extern "C" fn _start_rust() -> ! {
     add_task("Counter", task_counter);
     
     println!("=== KERNEL READY ===");
+    println!("[BOOT] All subsystems initialized");
+    println!("[BOOT] Entering shell (interactive mode)");
     #[cfg(feature = "fb")]
     {
         // Считаем пиксели цвета текста по всему экрану: если терминал

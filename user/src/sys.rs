@@ -13,10 +13,15 @@ pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_LSEEK: u64 = 8;
+pub const SYS_POLL: u64 = 7;
 pub const SYS_IOCTL: u64 = 16;
+pub const SYS_MMAP: u64 = 9;
+pub const SYS_BRK: u64 = 12;
 pub const SYS_GETPID: u64 = 39;
+pub const SYS_YIELD: u64 = 24;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAIT4: u64 = 61;
+pub const SYS_KILL: u64 = 62;
 pub const SYS_GETDENTS64: u64 = 217;
 /// Собственный вызов Malinka: запуск ELF из VFS.
 pub const SYS_SPAWN: u64 = 1000;
@@ -24,6 +29,15 @@ pub const SYS_SPAWN: u64 = 1000;
 // ── Флаги open ──────────────────────────────────────────────────────
 
 pub const O_RDONLY: u64 = 0;
+
+// ── Ошибки (errno) ─────────────────────────────────────────────────
+
+pub const ECHILD: i64 = 10;
+
+// ── Флаги wait4 ─────────────────────────────────────────────────────
+
+/// Не блокироваться, если завершённого ребёнка нет (вернётся 0).
+pub const WNOHANG: u64 = 1;
 
 // ── ioctl ───────────────────────────────────────────────────────────
 
@@ -47,6 +61,114 @@ impl WinSize {
             ws_xpixel: 0,
             ws_ypixel: 0,
         }
+    }
+}
+
+// ── poll ────────────────────────────────────────────────────────────
+
+/// Событие: на дескрипторе есть данные для чтения.
+pub const POLLIN: i16 = 0x0001;
+
+/// Один элемент массива для `poll`.
+///
+/// Layout как в Linux x86_64: `int fd` + `short events` + `short
+/// revents` = 8 байт, align 4. `packed` НЕ используется: он дал бы
+/// align_of == 1 (не ABI Linux) и запретил бы ссылки на поля
+/// packed-структуры (UB). Типы `i16` соответствуют C `short`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+// Инвариант ABI: layout совпадает с Linux struct pollfd.
+const _: () = assert!(core::mem::size_of::<PollFd>() == 8);
+const _: () = assert!(core::mem::align_of::<PollFd>() == 4);
+
+impl PollFd {
+    pub const fn new(fd: i32, events: i16) -> Self {
+        Self {
+            fd,
+            events,
+            revents: 0,
+        }
+    }
+}
+
+/// Опрос дескрипторов с явным timeout.
+///
+/// Возвращает число дескрипторов с готовыми событиями либо `-errno`.
+///
+/// ОГРАНИЧЕНИЕ ядра: поддерживается только `timeout == 0`
+/// (неблокирующий опрос). При `timeout != 0` ядро возвращает `-ENOSYS`
+/// — см. заголовок `src/syscall/poll.rs`.
+pub fn poll_timeout(fds: &mut [PollFd], timeout: i32) -> i64 {
+    if fds.is_empty() {
+        return 0;
+    }
+    unsafe {
+        // SAFETY: срез жив всё время вызова; ядро проверяет диапазон
+        // через user_range_valid и работает через copy_*_user.
+        syscall6(
+            SYS_POLL,
+            fds.as_mut_ptr() as u64,
+            fds.len() as u64,
+            timeout as u64,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// Неблокирующий опрос (`timeout == 0`).
+pub fn poll(fds: &mut [PollFd]) -> i64 {
+    poll_timeout(fds, 0)
+}
+
+/// Есть ли данные на stdin (fd 0) прямо сейчас.
+pub fn stdin_ready() -> bool {
+    let mut fds = [PollFd::new(0, POLLIN)];
+    poll(&mut fds) > 0 && (fds[0].revents & POLLIN) != 0
+}
+
+/// Завершает процесс по PID (`kill(pid, sig)`; сигнал ядро игнорирует).
+pub fn kill(pid: i64) -> i64 {
+    unsafe { syscall6(SYS_KILL, pid as u64, 0, 0, 0, 0, 0) }
+}
+
+// ── brk / mmap ───────────────────────────────────────────────────────
+
+/// Запрашивает или получает текущий конец heap процесса.
+///
+/// `addr == 0` — возвращает текущий brk.
+/// `addr > 0` — ядро расширяет heap до `addr` и возвращает новый brk
+/// (или -ENOMEM при неудаче).
+pub fn brk(addr: u64) -> i64 {
+    unsafe { syscall6(SYS_BRK, addr, 0, 0, 0, 0, 0) }
+}
+
+/// Анонимный mmap (MAP_ANONYMOUS | MAP_PRIVATE, PROT_READ | PROT_WRITE).
+///
+/// Возвращает базовый адрес или -errno. Используется аллокатором
+/// как fallback, когда brk не может расширить heap.
+pub fn mmap_anon(len: u64) -> i64 {
+    const PROT_READ: u64 = 1;
+    const PROT_WRITE: u64 = 2;
+    const MAP_PRIVATE: u64 = 0x02;
+    const MAP_ANONYMOUS: u64 = 0x20;
+    unsafe {
+        syscall6(
+            SYS_MMAP,
+            0,
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            u64::MAX, // fd = -1 (анонимная память)
+            0,
+        )
     }
 }
 
@@ -171,6 +293,17 @@ pub fn getpid() -> i64 {
     unsafe { syscall6(SYS_GETPID, 0, 0, 0, 0, 0, 0) }
 }
 
+/// Добровольно отдаёт квант планировщику (SYS_YIELD = 24).
+///
+/// Используется в опрашивающих циклах (ожидание ребёнка с параллельным
+/// контролем stdin), чтобы не сжигать CPU и не морить голодом другие
+/// процессы.
+pub fn yield_now() {
+    unsafe {
+        syscall6(SYS_YIELD, 0, 0, 0, 0, 0, 0);
+    }
+}
+
 /// Запускает ELF из VFS. Возвращает PID ребёнка или `-errno`.
 pub fn spawn(path: &str) -> i64 {
     let mut p = [0u8; 128];
@@ -180,18 +313,31 @@ pub fn spawn(path: &str) -> i64 {
 }
 
 /// Ожидает завершения ребёнка, записывает wait-статус.
-pub fn wait4(pid: i64, status: &mut i32) -> i64 {
+///
+/// `options` — биты WNOHANG. Возвращает PID ребёнка, 0 при WNOHANG
+/// без готового ребёнка, либо `-errno`.
+pub fn wait4(pid: i64, status: &mut i32, options: u64) -> i64 {
     unsafe {
+        // SAFETY: статус передаётся ядру как указатель в наше адресное
+        // пространство; ядро проверяет его через user_range_valid +
+        // copy_to_user перед записью.
         syscall6(
             SYS_WAIT4,
             pid as u64,
             status as *mut i32 as u64,
-            0,
+            options,
             0,
             0,
             0,
         )
     }
+}
+
+/// Неблокирующая проверка: Some((pid, code)), если ребёнок завершился;
+/// None — если ещё жив или ошибка (отличается по pid < 0 в сырой версии).
+pub fn wait4_nowait(pid: i64) -> i64 {
+    let mut status: i32 = 0;
+    wait4(pid, &mut status, WNOHANG)
 }
 
 pub fn exit(code: i64) -> ! {

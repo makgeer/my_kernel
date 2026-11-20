@@ -1092,6 +1092,11 @@ pub fn take_child_exit(parent_pid: usize, child_pid: i64) -> Option<(usize, i64)
 }
 
 /// Есть ли у процесса ребёнок с указанным PID (или любой при -1).
+///
+/// Учитывает и завершённых детей с неподтверждённым статусом
+/// (`exit_pending`): такой ребёнок ещё может быть «забран» через
+/// take_child_exit, поэтому для wait4 он НЕ является основанием для
+/// ECHILD.
 pub fn has_child(parent_pid: usize, child_pid: i64) -> bool {
     interrupts::without_interrupts(|| {
         let pm = PROCESS_MANAGER.lock();
@@ -1100,7 +1105,7 @@ pub fn has_child(parent_pid: usize, child_pid: i64) -> bool {
                 .as_ref()
                 .map(|p| {
                     p.parent_pid == parent_pid
-                        && p.state != ProcessState::Terminated
+                        && (p.state != ProcessState::Terminated || p.exit_pending)
                         && (child_pid == -1 || p.pid as i64 == child_pid)
                 })
                 .unwrap_or(false)

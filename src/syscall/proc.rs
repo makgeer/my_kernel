@@ -69,10 +69,13 @@ pub fn sys_execve(_ctx: &mut SyscallContext) -> i64 {
 /// wait4(pid, status, options, rusage).
 ///
 /// pid > 0 — ждать конкретного ребёнка; pid == -1 — любого.
+/// options: WNOHANG (1) — не блокироваться, если ребёнка ещё нет.
 /// Возвращает PID завершившегося ребёнка и записывает exit-код в status.
 pub fn sys_wait4(ctx: &mut SyscallContext) -> i64 {
     let pid = ctx.args.arg(0) as i64;
     let status_addr = ctx.args.arg(1);
+    // ABI wait4(pid, status, options, rusage): options — третий аргумент.
+    let options = ctx.args.arg(2);
 
     let parent = process_manager::current_pid().unwrap_or(0);
     if parent == 0 {
@@ -96,8 +99,14 @@ pub fn sys_wait4(ctx: &mut SyscallContext) -> i64 {
         return child as i64;
     }
 
+    // Несуществующий ребёнок — ECHILD даже при WNOHANG.
     if pid > 0 && !process_manager::has_child(parent, pid) {
         return -errno::ECHILD;
+    }
+
+    // WNOHANG: завершённых детей нет — вернуть 0 без блокировки.
+    if options & 1 != 0 {
+        return 0;
     }
 
     if ctx.block(WaitKind::Child(pid)) {

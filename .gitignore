@@ -51,3 +51,5 @@ __pycache__/
 # Артефакты tools/probe_ush.py
 probe_ush.log
 probe_ush_bochs.out
+# Лог serial VirtualBox (артефакт запуска VM)
+vbox_serial.log

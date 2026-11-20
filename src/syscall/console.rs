@@ -39,6 +39,17 @@ pub fn try_read(buf: &mut [u8]) -> usize {
     n
 }
 
+/// Есть ли доступные данные на входе (без извлечения).
+///
+/// Используется poll: проверяет, готов ли stdin (fd 0). Извлечение
+/// данных — только через try_read, иначе poll "съест" ввод.
+pub fn has_input() -> bool {
+    if KEYBOARD_BUFFER.lock().first().is_some() {
+        return true;
+    }
+    crate::process_manager::irq_owner(4).is_none() && crate::serial::serial_has_data()
+}
+
 /// Блокирующее чтение: ждёт появления хотя бы одного байта.
 ///
 /// Используется как fallback, когда в системе нет других готовых
