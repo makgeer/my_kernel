@@ -24,14 +24,40 @@ SERIAL_LOG = os.path.join(ROOT, "probe_ush.log")
 BOCHS_LOG = os.path.join(ROOT, "probe_ush_bochs.out")
 
 # Сценарий: (что ждём, что отправляем, таймаут)
+#
+# Поиск маркеров ПОСЛЕДОВАТЕЛЬНЫЙ (Reader.wait_for_new): каждый шаг
+# рассматривает только вывод, появившийся после предыдущего маркера.
+# Иначе "/bin" совпал бы с эхом команды `cd /bin`, а "--More--" — с
+# более ранним выводом, и тест проходил бы, ничего не проверяя.
+#
+# `\x03` = Ctrl+C, `\x04` = Ctrl+D (отправляются без Enter: их читает
+# poll/read внутри ush).
+#
+# Последний шаг — Ctrl+D, а НЕ `exit`: ush выходит, остаётся kernel
+# shell, а `exit` в kernel shell останавливает систему (cli+hlt),
+# поэтому слать его в завершающей фазе нельзя.
 STEPS = [
     ("ush> ", "ush\n", 40),
     ("Commands:", "help\n", 20),
     ("hello-from-ring3", "echo hello-from-ring3\n", 20),
     ("hello.elf", "ls /bin\n", 20),
+    # A3: run резолвит относительное имя в /bin/<name>.elf и ждёт ребёнка.
     ("ush: exit code 0", "run hello\n", 30),
+    # A3.3: Ctrl+C убивает запущенную программу, shell остаётся жив.
+    ("ush: spawn /bin/loop_a.elf", "run loop_a\n", 30),
+    ("ush: interrupted", "\x03", 30),
     ("ush> ", "pid\n", 20),
+    # A3.4: cd/pwd и ls без аргумента (ls резолвит путь от cwd).
+    ("ush> ", "cd /bin\n", 20),
+    ("/bin", "pwd\n", 20),
+    ("init.elf", "ls\n", 20),
+    # A3.6 + A3.5: cat текстового узла вне /bin и постраничный вывод.
+    ("--More--", "cat /etc/motd\n", 30),
+    ("End of message", "\n", 20),
+    # A3.3: Ctrl+D на пустой строке возвращает в kernel shell.
     ("user shell (PID", "exit\n", 20),
+    ("ush> ", "ush\n", 40),
+    ("user shell (PID", "\x04", 20),
 ]
 
 
@@ -42,6 +68,9 @@ class Reader(threading.Thread):
         self.buf = bytearray()
         self.lock = threading.Lock()
         self.stop = False
+        # Курсор последовательного поиска: позиция, до которой вывод уже
+        # был сопоставлен с маркером. Двигает его только основной поток.
+        self.consumed = 0
 
     def run(self):
         while not self.stop:
@@ -60,10 +89,19 @@ class Reader(threading.Thread):
         with self.lock:
             return self.buf.decode("utf-8", "replace")
 
-    def wait_for(self, marker, timeout):
+    def wait_for_new(self, marker, timeout):
+        """Ждёт `marker` в выводе, появившемся после предыдущего шага.
+
+        Возвращает True и сдвигает курсор за найденный маркер. Такой
+        поиск не даёт совпасть с более ранним выводом (в отличие от
+        поиска по всему буферу).
+        """
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if marker in self.text():
+            text = self.text()
+            idx = text.find(marker, self.consumed)
+            if idx >= 0:
+                self.consumed = idx + len(marker)
                 return True
             time.sleep(0.2)
         return False
@@ -112,25 +150,20 @@ def main():
     result = "UNKNOWN"
     failed = None
     try:
-        if not reader.wait_for("Welcome to Malinka shell!", timeout):
+        if not reader.wait_for_new("Welcome to Malinka shell!", timeout):
             result = "NO_PROMPT"
         else:
             time.sleep(1)
             result = "OK"
             for marker, command, step_timeout in STEPS:
                 sock.sendall(command.encode())
-                if not reader.wait_for(marker, step_timeout):
+                if not reader.wait_for_new(marker, step_timeout):
                     result = f"MISSING: {marker!r} after {command!r}"
                     failed = marker
                     break
                 time.sleep(0.4)
     finally:
         reader.stop = True
-        try:
-            sock.sendall(b"exit\n")
-            time.sleep(1)
-        except OSError:
-            pass
         try:
             sock.close()
         except OSError:

@@ -22,6 +22,41 @@ static SERIALD: &[u8] = include_bytes!("../user_programs/seriald.elf");
 static SYSCALL_FULL: &[u8] = include_bytes!("../user_programs/syscall_full.elf");
 static USH: &[u8] = include_bytes!("../user_programs/ush.elf");
 
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): содержимое /etc/motd.
+///
+/// Текст /etc/motd — информационный баннер системы.
+///
+/// Длиннее экрана намеренно (25 строк > порога пагинации 24): так
+/// `cat /etc/motd` проверяет и вывод файла, и постраничную пагинацию
+/// (`--More--`) без отдельного «тестового» файла.
+static MOTD: &[u8] = b"\
+======================================================\n\
+Welcome to Malinka OS\n\
+======================================================\n\
+\n\
+  Kernel version : 0.1 (no_std, ring 3 user shell)\n\
+  Architecture   : x86_64, UP (single CPU)\n\
+  Scheduler      : round-robin, quantum = 5 ticks\n\
+  Filesystem     : initrd VFS (/bin, /etc)\n\
+  Syscalls       : 40 (poll, wait4, spawn, kill, ipc)\n\
+\n\
+  Shell commands : help, echo, cd, pwd, ls, cat,\n\
+                   run, pid, about, exit\n\
+\n\
+  Ctrl+C kills the running program\n\
+  Ctrl+D on an empty line exits the shell\n\
+\n\
+  Known limits:\n\
+    - poll supports timeout = 0 only\n\
+    - no pipes and redirects yet (stage A4)\n\
+    - no kernel signals: Ctrl+C is done by ush\n\
+    - cwd is stored in the shell, not in the kernel\n\
+\n\
+  Verified on: Bochs (primary), VirtualBox (secondary)\n\
+======================================================\n\
+End of message\n\
+";
+
 /// Создаёт каталог /bin с программами.
 fn create_bin_dir() -> FsNode {
     let bin = FsNode::dir("bin");
@@ -41,10 +76,47 @@ fn create_bin_dir() -> FsNode {
     bin
 }
 
+/// Считает переводы строк — для проверки длины motd на этапе компиляции.
+const fn count_lines(bytes: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Высота экрана, которую отдаёт `ioctl(0, TIOCGWINSZ)` (см.
+/// `syscall/ioctl.rs`: 25 строк). Пагинация ush ставит `--More--` на
+/// строке `rows - 1 = 24`, поэтому motd обязан быть не короче 25 строк,
+/// иначе шаг `cat /etc/motd` в probe_ush.py перестанет проверять
+/// пагинацию. Проверка — на этапе компиляции, чтобы правка текста не
+/// сломала тест молча.
+const _: () = assert!(count_lines(MOTD) >= 25);
+
+/// Создаёт каталог /etc с одним текстовым узлом (motd).
+/// Нужен как проверка cat по не-ELF файлу в initrd.
+fn create_etc_dir() -> FsNode {
+    let etc = FsNode::dir("etc");
+    etc.add_child(Box::new(FsNode::file("motd", MOTD)));
+    etc
+}
+
 /// Монтирует initrd в VFS.
 pub fn mount() {
     let bin = create_bin_dir();
-    crate::fs::mount_root(vec![Box::new(bin)]);
-    crate::println!("initrd: mounted /bin ({} files)", 13);
+    let etc = create_etc_dir();
+    // Счётчик считается по факту, а не хардкодом: отчёт о монтировании
+    // не должен расходиться с содержимым VFS.
+    let n_bin = bin.children.lock().len();
+    let n_etc = etc.children.lock().len();
+    crate::fs::mount_root(vec![Box::new(bin), Box::new(etc)]);
+    crate::println!(
+        "initrd: mounted /bin ({} files), /etc ({} files)",
+        n_bin, n_etc
+    );
 }
 

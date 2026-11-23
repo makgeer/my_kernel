@@ -90,11 +90,17 @@ fn run(line: &str, editor: &mut LineEditor) {
         "pwd" => pwd(),
         "ls" => {
             let mut buf = [0u8; 256];
-            ls(if args.is_empty() { cwd() } else { resolve_path(args, &mut buf) });
+            let path: &str = if args.is_empty() {
+                cwd()
+            } else {
+                resolve_path(args, &mut buf)
+            };
+            ls(path, editor);
         }
         "cat" => {
             let mut buf = [0u8; 256];
-            cat(resolve_path(args, &mut buf));
+            let path = resolve_path(args, &mut buf);
+            cat(path, editor);
         }
         // run НЕ использует resolve_path: program_path внутри сам
         // добавляет /bin/ prefix и .elf к относительным именам.
@@ -230,14 +236,86 @@ fn errno(what: &str, code: i64) {
     sys::write_str("\n");
 }
 
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): постраничный вывод (A3.5).
+///
+/// Высота экрана берётся из `ioctl(0, TIOCGWINSZ)`. Если запрос не
+/// поддерживается или строки равны нулю — пагинация молча выключается:
+/// отсутствие размера окна не ошибка и не должно останавливать shell.
+/// Страница на одну строку меньше экрана, чтобы `--More--` не съедал
+/// последнюю видимую строку.
+struct Pager {
+    /// Строк на страницу; 0 — пагинация выключена.
+    rows: usize,
+    /// Строк, выведенных в текущую страницу.
+    drawn: usize,
+    /// Вывод прерван (`q` или Ctrl+C).
+    stopped: bool,
+}
+
+impl Pager {
+    fn new() -> Self {
+        let rows = match sys::winsize() {
+            Some(ws) => (ws.ws_row as usize).saturating_sub(1),
+            None => 0,
+        };
+        Self {
+            rows,
+            drawn: 0,
+            stopped: false,
+        }
+    }
+
+    /// Учитывает законченную строку. Возвращает `true`, если вывод
+    /// нужно прекратить (пользователь нажал `q`).
+    fn note_line(&mut self, editor: &mut LineEditor) -> bool {
+        if self.rows == 0 || self.stopped {
+            return self.stopped;
+        }
+        self.drawn += 1;
+        if self.drawn < self.rows {
+            return false;
+        }
+        self.page_break(editor);
+        self.stopped
+    }
+
+    /// Печатает `--More--` и ждёт: Enter/Space — следующая страница,
+    /// `q` или Ctrl+C — конец вывода. Прочие байты игнорируются.
+    fn page_break(&mut self, editor: &mut LineEditor) {
+        sys::write_str("--More--");
+        loop {
+            match editor.read_byte() {
+                Some(b'\n') | Some(b'\r') | Some(b' ') => {
+                    // Убираем подсказку, чтобы она не осталась в выводе.
+                    sys::write_str("\r\x1b[K");
+                    self.drawn = 0;
+                    return;
+                }
+                Some(b'q') | Some(0x03) => {
+                    sys::write_str("\n");
+                    self.stopped = true;
+                    return;
+                }
+                // EOF: читать больше нечего, вывод останавливаем.
+                None => {
+                    self.stopped = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Список каталога: формат linux_dirent64
 /// (d_ino u64, d_off i64, d_reclen u16, d_type u8, d_name[]).
-fn ls(path: &str) {
+fn ls(path: &str, editor: &mut LineEditor) {
     let fd = sys::open(path, sys::O_RDONLY);
     if fd < 0 {
         errno("ls", fd);
         return;
     }
+    let mut pager = Pager::new();
     let mut buf = [0u8; 512];
     loop {
         let n = sys::getdents64(fd, &mut buf);
@@ -265,13 +343,22 @@ fn ls(path: &str) {
             sys::write_str(if dtype == 4 { "d  " } else { "-  " });
             sys::write_str(name);
             sys::write_str("\n");
+            if pager.note_line(editor) {
+                break;
+            }
             off += reclen;
+        }
+        // Пагинация остановлена на внутренней странице — выходим и из
+        // внешнего цикла, иначе getdents продолжал бы вывод.
+        if pager.stopped {
+            break;
         }
     }
     sys::close(fd);
 }
 
-fn cat(path: &str) {
+/// Вывод файла постранично (см. `Pager`).
+fn cat(path: &str, editor: &mut LineEditor) {
     if path.is_empty() {
         sys::write_str("usage: cat <path>\n");
         return;
@@ -281,8 +368,9 @@ fn cat(path: &str) {
         errno("cat", fd);
         return;
     }
+    let mut pager = Pager::new();
     let mut buf = [0u8; 256];
-    loop {
+    'read: loop {
         let n = sys::read(fd, &mut buf);
         if n < 0 {
             errno("cat", n);
@@ -291,7 +379,25 @@ fn cat(path: &str) {
         if n == 0 {
             break;
         }
-        let _ = sys::write(1, &buf[..n as usize]);
+        // read возвращает число байт из ring 0 — явный потолок по
+        // размеру буфера, чтобы срез buf[..n] не вышел за границы.
+        let n = (n as usize).min(buf.len());
+        let mut start = 0usize;
+        while start < n {
+            let mut end = start;
+            while end < n && buf[end] != b'\n' {
+                end += 1;
+            }
+            let line_done = end < n;
+            // Хвост блока без перевода строки печатается целиком:
+            // строка может продолжаться в следующем блоке.
+            let take = if line_done { end + 1 } else { n };
+            let _ = sys::write(1, &buf[start..take]);
+            start = take;
+            if line_done && pager.note_line(editor) {
+                break 'read;
+            }
+        }
     }
     sys::close(fd);
 }
