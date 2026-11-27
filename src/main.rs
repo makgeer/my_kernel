@@ -31,11 +31,8 @@ mod fonts;
 mod fs_initrd;
 mod ata;
 mod btrfs;
-// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): ACPI poweroff (S5).
 mod acpi;
-// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): обновление ядра.
 mod update;
-// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): libk — базовая
 // библиотека ядра (mem/str/spinlock/print).
 mod libk;
 
@@ -44,6 +41,28 @@ use crate::scheduler::{add_task};
 use crate::tasks::{task_hello, task_counter};
 #[cfg(feature = "fb")]
 use crate::limine_fb::FRAMEBUFFER_REQUEST;
+
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): FPU/SSE для user-space.
+///
+/// x86_64 SysV ABI требует SSE2, и статический musl использует SSE
+/// (копирование TLS, memcpy). Если CR4.OSFXSR/OSXMMEXCPT не выставлены
+/// или CR0.EM=1, первая же SSE-инструкция в ring 3 даёт #UD.
+fn init_fpu_sse() {
+    use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+    // SAFETY: CR0/CR4 — привилегированные регистры, запись из ring 0
+    // при инициализации. EM/TS снимаются (FPU/SSE доступны), MP
+    // выставляется по рекомендации Intel для x87/SSE.
+    unsafe {
+        let mut cr0 = Cr0::read();
+        cr0.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED);
+        cr0.insert(Cr0Flags::MONITOR_COPROCESSOR);
+        Cr0::write(cr0);
+
+        Cr4::update(|flags| {
+            flags.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
+        });
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn _start_rust() -> ! {
@@ -215,6 +234,12 @@ pub extern "C" fn _start_rust() -> ! {
         println!("Framebuffer disabled (no-fb mode, text VGA only)");
     }
     
+    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): FPU/SSE для musl.
+    // x86_64 SysV ABI требует SSE2; musl использует SSE-инструкции
+    // (например, movq %rax,%xmm0 в __init_tls). Без CR4.OSFXSR/OSXMMEXCPT
+    // и при CR0.EM=1 любая SSE-инструкция даёт #UD.
+    init_fpu_sse();
+
     // Инициализируем GDT
     gdt::init_gdt();
 

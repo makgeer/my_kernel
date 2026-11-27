@@ -41,6 +41,75 @@ pub fn sys_exit(ctx: &mut SyscallContext) {
     ctx.exit_current(code);
 }
 
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): exit_group (#231).
+///
+/// В текущей модели поток = процесс, поэтому завершение группы — это
+/// завершение единственного потока. Нужен musl: `exit()` вызывает
+/// именно exit_group, и без него main не завершается штатно.
+pub fn sys_exit_group(ctx: &mut SyscallContext) {
+    sys_exit(ctx);
+}
+
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): set_tid_address (#218).
+///
+/// musl вызывает его в __init_tp и сохраняет возвращённый tid.
+/// Адрес clear_child_tid запоминаем на будущее (потоки появятся позже).
+pub fn sys_set_tid_address(ctx: &mut SyscallContext) -> i64 {
+    let addr = ctx.args.arg(0);
+    // Адрес может быть 0 (не используется) или валидным user-указателем.
+    if addr != 0 && !user_range_valid(addr, 4, true) {
+        return -errno::EFAULT;
+    }
+    process_manager::set_clear_child_tid(addr);
+    process_manager::current_pid().unwrap_or(0) as i64
+}
+
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): arch_prctl (#158).
+///
+/// musl __init_tls вызывает ARCH_SET_FS (0x1002), чтобы установить
+/// базу TLS. FS_BASE пишется в MSR и сохраняется в контексте процесса
+/// (см. process_manager::set_current_fs_base), чтобы пережить
+/// переключение на другой процесс.
+pub fn sys_arch_prctl(ctx: &mut SyscallContext) -> i64 {
+    const ARCH_SET_GS: u64 = 0x1001;
+    const ARCH_SET_FS: u64 = 0x1002;
+    const ARCH_GET_FS: u64 = 0x1003;
+    const ARCH_GET_GS: u64 = 0x1004;
+
+    let code = ctx.args.arg(0);
+    let addr = ctx.args.arg(1);
+    match code {
+        ARCH_SET_FS => {
+            // Адрес TLS должен быть валидным user-адресом (ядро его не
+            // разыменовывает, но невалидный указатель даст #PF в ring 3
+            // при первом же обращении к TLS — отклоняем заранее).
+            if addr == 0 || !user_range_valid(addr, 8, false) {
+                return -errno::EFAULT;
+            }
+            // SAFETY: wrmsr IA32_FS_BASE доступен из ring 0; адрес
+            // проверен как user-диапазон.
+            x86_64::registers::model_specific::FsBase::write(
+                x86_64::VirtAddr::new(addr),
+            );
+            process_manager::set_current_fs_base(addr);
+            0
+        }
+        ARCH_GET_FS => {
+            let value = x86_64::registers::model_specific::FsBase::read().as_u64();
+            if !copy_to_user(
+                &value as *const u64 as *const u8,
+                addr,
+                core::mem::size_of::<u64>(),
+            ) {
+                return -errno::EFAULT;
+            }
+            0
+        }
+        ARCH_SET_GS | ARCH_GET_GS => -errno::ENOSYS,
+        _ => -errno::EINVAL,
+    }
+}
+
 /// spawn(path) — загружает ELF из VFS и создаёт процесс.
 /// Возвращает PID нового процесса.
 pub fn sys_spawn(ctx: &mut SyscallContext) -> i64 {

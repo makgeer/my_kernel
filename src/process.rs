@@ -23,7 +23,10 @@ pub const USER_CODE_BASE: u64 = 0x4000_0000_0000; // 0x0000400000000000
 /// Базовый виртуальный адрес для пользовательского стека.
 /// Растёт вниз от вершины.
 pub const USER_STACK_TOP: u64 = 0x4000_0001_0000; // 0x0000400000010000
-pub const USER_STACK_SIZE: usize = 4 * 1024; // 4 страницы = 16 KB
+// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): 4 страницы = 16 КиБ.
+// Было 4*1024 (одна страница): musl укладывался, mlibc — нет
+// (#PF на второй странице стека при инициализации).
+pub const USER_STACK_SIZE: usize = 4 * 4096; // 4 страницы = 16 KB
 
 /// Guard pages: одна незараплененная страница сверху и снизу стека.
 /// При переполнении — #PF (stack overflow detected), а не silent corruption.
@@ -162,6 +165,197 @@ pub fn create_process(code: &[u8], entry_offset: u64) -> Result<Process, &'stati
     })
 }
 
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): построение начального
+/// стека процесса (argc/argv/envp/auxv).
+///
+/// Формат — Linux x86_64 System V ABI, его читают musl (`__init_libc`)
+/// и mlibc:
+///
+/// ```text
+///   RSP + 0        : argc
+///   RSP + 8        : argv[0] ... argv[argc-1], NULL
+///   ...            : envp[0] ... NULL
+///   ...            : auxv: (type, value) ..., AT_NULL, 0
+///   выше           : строки (argv[0], AT_EXECFN), 16 байт AT_RANDOM
+/// ```
+///
+/// Без auxv musl падает: `__init_libc` читает AT_PHDR/AT_PHNUM/
+/// AT_PHENT/AT_PAGESZ/AT_RANDOM/AT_EXECFN.
+///
+/// Безопасность (п.12): все записи идут через `write_user_bytes`,
+/// который транслирует КАЖДУЮ страницу через `translate_in_p4` и
+/// проверяет границы; переполнение стека ловится по нижней границе.
+mod stack_build {
+    use super::USER_STACK_TOP;
+
+    /// Значения auxv (Linux x86_64).
+    const AT_NULL: u64 = 0;
+    const AT_PHDR: u64 = 3;
+    const AT_PHENT: u64 = 4;
+    const AT_PHNUM: u64 = 5;
+    const AT_PAGESZ: u64 = 6;
+    const AT_BASE: u64 = 7;
+    const AT_ENTRY: u64 = 9;
+    const AT_UID: u64 = 11;
+    const AT_EUID: u64 = 12;
+    const AT_GID: u64 = 13;
+    const AT_EGID: u64 = 14;
+    const AT_HWCAP: u64 = 16;
+    const AT_RANDOM: u64 = 25;
+    const AT_EXECFN: u64 = 31;
+    const AT_SECURE: u64 = 23;
+
+    /// Нижняя граница стека (первая замапленная страница).
+    const STACK_LOW: u64 = USER_STACK_TOP - super::USER_STACK_SIZE as u64;
+
+    /// Записывает байты в user-память процесса по виртуальному адресу.
+    ///
+    /// Транслирует каждую страницу отдельно: запись может пересекать
+    /// границу страниц (AT_RANDOM/строки). Возвращает false, если
+    /// диапазон выходит за стек или страница не замаплена.
+    fn write_user_bytes(p4_phys: u64, virt: u64, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let end = match virt.checked_add(data.len() as u64) {
+            Some(e) => e,
+            None => return false,
+        };
+        if virt < STACK_LOW || end > USER_STACK_TOP {
+            return false;
+        }
+        let hhdm = crate::paging::hhdm_offset();
+        let mut written = 0usize;
+        while written < data.len() {
+            let cur = virt + written as u64;
+            let page = cur & !0xFFF;
+            let off = (cur - page) as usize;
+            let phys = match crate::paging::translate_in_p4(p4_phys, page) {
+                Some(p) => p,
+                None => return false,
+            };
+            let chunk = (4096 - off).min(data.len() - written);
+            // SAFETY: phys — физический адрес замапленной страницы,
+            // полученный из page table процесса; HHDM отображает всю
+            // физическую память. chunk не выходит за границу страницы.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(written),
+                    (phys + hhdm + off as u64) as *mut u8,
+                    chunk,
+                );
+            }
+            written += chunk;
+        }
+        true
+    }
+
+    /// Пишет u64 на стек (с проверкой через write_user_bytes).
+    fn push_u64(p4_phys: u64, rsp: &mut u64, value: u64) -> bool {
+        *rsp = match rsp.checked_sub(8) {
+            Some(v) => v,
+            None => return false,
+        };
+        write_user_bytes(p4_phys, *rsp, &value.to_le_bytes())
+    }
+
+    /// Строит начальный стек процесса.
+    ///
+    /// `argv0` — имя программы (например, "/bin/hello_musl.elf").
+    /// Возвращает RSP для входа в `_start` либо None при ошибке.
+    pub fn build(
+        p4_phys: u64,
+        argv0: &str,
+        phdr_addr: u64,
+        phnum: u16,
+        phentsize: u16,
+        entry: u64,
+    ) -> Option<u64> {
+        let mut rsp = USER_STACK_TOP;
+
+        // 1. Строка argv[0] + NUL.
+        let mut name = [0u8; 96];
+        let n = argv0.len().min(name.len() - 1);
+        name[..n].copy_from_slice(&argv0.as_bytes()[..n]);
+        rsp = rsp.checked_sub((n + 1) as u64)?;
+        if !write_user_bytes(p4_phys, rsp, &name[..n + 1]) {
+            return None;
+        }
+        let argv0_addr = rsp;
+
+        // 2. AT_RANDOM: 16 байт. Источник — TIMER_TICKS и адрес стека;
+        //    криптостойкость не требуется (это canary для SSP), но
+        //    нули сделали бы защиту бесполезной.
+        let ticks = crate::interrupts::TIMER_TICKS
+            .load(core::sync::atomic::Ordering::Relaxed);
+        let mut rnd = [0u8; 16];
+        let seed = (ticks as u64) ^ p4_phys.rotate_left(17) ^ entry;
+        for (i, b) in rnd.iter_mut().enumerate() {
+            *b = ((seed >> ((i % 8) * 8)) as u8) ^ (i as u8).wrapping_mul(31);
+        }
+        rsp = rsp.checked_sub(16)?;
+        if !write_user_bytes(p4_phys, rsp, &rnd) {
+            return None;
+        }
+        let random_addr = rsp;
+
+        // 3. Выравнивание: на входе в _start RSP % 16 == 0.
+        rsp &= !0xF;
+
+        // 4. auxv в обратном порядке (стек растёт вниз), затем AT_NULL.
+        let auxv: [(u64, u64); 14] = [
+            (AT_NULL, 0),
+            (AT_EXECFN, argv0_addr),
+            (AT_SECURE, 0),
+            (AT_RANDOM, random_addr),
+            (AT_HWCAP, 0),
+            (AT_EGID, 0),
+            (AT_GID, 0),
+            (AT_EUID, 0),
+            (AT_UID, 0),
+            (AT_ENTRY, entry),
+            (AT_BASE, 0),
+            (AT_PAGESZ, 4096),
+            (AT_PHENT, phentsize as u64),
+            (AT_PHNUM, phnum as u64),
+        ];
+        for (t, v) in auxv.iter() {
+            if !push_u64(p4_phys, &mut rsp, *v) {
+                return None;
+            }
+            if !push_u64(p4_phys, &mut rsp, *t) {
+                return None;
+            }
+        }
+        // AT_PHDR — первым в массиве выше, добавляем отдельно, чтобы
+        // не путать порядок: пары идут (type, value) от высоких адресов.
+        if !push_u64(p4_phys, &mut rsp, phdr_addr) {
+            return None;
+        }
+        if !push_u64(p4_phys, &mut rsp, AT_PHDR) {
+            return None;
+        }
+
+        // 5. envp: пустой (NULL-терминатор).
+        if !push_u64(p4_phys, &mut rsp, 0) {
+            return None;
+        }
+        // 6. argv: [argv0, NULL] — пушим в обратном порядке.
+        if !push_u64(p4_phys, &mut rsp, 0) {
+            return None;
+        }
+        if !push_u64(p4_phys, &mut rsp, argv0_addr) {
+            return None;
+        }
+        // 7. argc = 1.
+        if !push_u64(p4_phys, &mut rsp, 1) {
+            return None;
+        }
+
+        Some(rsp)
+    }
+}
+
 /// Создаёт новый процесс из ELF64-файла.
 ///
 /// # Аргументы
@@ -178,6 +372,15 @@ pub fn create_process(code: &[u8], entry_offset: u64) -> Result<Process, &'stati
 /// USER_CODE_BASE), здесь виртуальные адреса сегментов берутся из самого
 /// ELF — процесс может загрузиться по любому адресу, заданному линкером.
 pub fn create_elf_process(elf_bytes: &[u8]) -> Result<Process, &'static str> {
+    create_elf_process_named(elf_bytes, "")
+}
+
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): вариант с именем
+/// программы для argv[0]/AT_EXECFN.
+pub fn create_elf_process_named(
+    elf_bytes: &[u8],
+    name: &str,
+) -> Result<Process, &'static str> {
     // 1. Создаём изолированную P4 таблицу
     let p4_phys = paging::create_user_p4()?;
 
@@ -218,9 +421,24 @@ pub fn create_elf_process(elf_bytes: &[u8]) -> Result<Process, &'static str> {
     // - Нижний: USER_STACK_TOP - (stack_pages+1)*4096 (не мапим)
     // При переполнении стека → #PF → можно поймать и обработать.
 
+    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): начальный стек
+    // с argc/argv/envp/auxv — обязателен для musl и mlibc.
+    // AT_PHDR указывает на таблицу program headers в адресном
+    // пространстве процесса: load_bias + e_phoff.
+    let phdr_addr = load_result.load_bias.wrapping_add(load_result.phoff);
+    let rsp = stack_build::build(
+        p4_phys,
+        if name.is_empty() { "program" } else { name },
+        phdr_addr,
+        load_result.phnum,
+        load_result.phentsize,
+        load_result.entry_point,
+    )
+    .ok_or("create_elf_process: failed to build initial stack")?;
+
     println!(
-        "ELF process created: P4=0x{:016x}, entry=0x{:016x}, stack_top=0x{:016x}",
-        p4_phys, load_result.entry_point, USER_STACK_TOP
+        "ELF process created: P4=0x{:016x}, entry=0x{:016x}, rsp=0x{:016x}",
+        p4_phys, load_result.entry_point, rsp
     );
 
     // Регистрируем процесс в менеджере процессов (для вытесняющего
@@ -231,7 +449,7 @@ pub fn create_elf_process(elf_bytes: &[u8]) -> Result<Process, &'static str> {
         "elf",
         p4_phys,
         load_result.entry_point,
-        USER_STACK_TOP,
+        rsp,
     ) {
         Ok(new_pid) => {
             pid = new_pid;
@@ -249,7 +467,7 @@ pub fn create_elf_process(elf_bytes: &[u8]) -> Result<Process, &'static str> {
     Ok(Process {
         p4_phys,
         entry_point: load_result.entry_point,
-        stack_top: USER_STACK_TOP,
+        stack_top: rsp,
         pid,
     })
 }
@@ -266,7 +484,7 @@ pub fn load_program_from_fs(path: &str) -> Result<Process, &'static str> {
     if data.is_empty() {
         return Err("fs: empty file");
     }
-    create_elf_process(&data)
+    create_elf_process_named(&data, path)
 }
 
 /// Запускает процесс: переключает адресное пространство и переходит в ring 3.

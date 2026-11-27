@@ -106,6 +106,9 @@ pub fn init_idt() {
     // Загружаем IDT
     idt.load();
 
+    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): MSR для `syscall`.
+    init_syscall_msr();
+
     // Инициализируем PIC (ремапим на 0x20-0x2F)
     init_pic();
 
@@ -794,6 +797,149 @@ unsafe extern "C" fn syscall_entry() -> ! {
 }
 
 // ---------------------------------------------------------------------------
+// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): инструкция `syscall` (MSR).
+//
+// musl (и mlibc с linux-ABI) делает системные вызовы инструкцией `syscall`,
+// а не `int 0x80`. Для неё нужны:
+//   - EFER.SCE = 1 (разрешение SYSCALL/SYSRET);
+//   - IA32_STAR  — селекторы CS/SS для входа и база для SYSRET;
+//   - IA32_LSTAR — адрес точки входа;
+//   - IA32_FMASK — какие биты RFLAGS гасить на входе (IF обязателен,
+//     иначе прерывание может прийти до переключения на kernel-стек).
+//
+// Вход `syscall` НЕ переключает стек: RSP остаётся user-стеком, а CPU
+// кладёт в RCX адрес возврата, в R11 — RFLAGS. Поэтому обёртка сразу
+// переключается на статический kernel-стек и строит на нём ТАКОЙ ЖЕ
+// IRET-фрейм, какой CPU строит для int 0x80. Дальше работает общий
+// syscall_handler_rust — без дублирования диспетчера.
+//
+// Почему можно использовать один общий стек: вытеснение из ring 0
+// запрещено (process_manager), поэтому вложенных входов в syscall нет.
+// При block/exit контекст процесса сохраняется в PCB до переключения,
+// и глобальный SAVED_USER_RSP больше не нужен.
+// ---------------------------------------------------------------------------
+
+/// Размер kernel-стека для входа по `syscall` (16 КиБ).
+const SYSCALL_STACK_SIZE: usize = 16384;
+
+#[repr(C, align(16))]
+struct SyscallStack([u8; SYSCALL_STACK_SIZE]);
+
+/// Kernel-стек для инструкции `syscall`. Отдельный от TSS.rsp0:
+/// SYSCALL не переключает стек автоматически.
+static mut SYSCALL_STACK: SyscallStack = SyscallStack([0; SYSCALL_STACK_SIZE]);
+
+/// User-RSP на момент входа в `syscall` (нужен только до построения
+/// IRET-фрейма; далее RSP процесса живёт в PCB/фрейме).
+static mut SAVED_USER_RSP: u64 = 0;
+
+// MSR-адреса SYSCALL/SYSRET.
+const MSR_EFER: u32 = 0xC000_0080;
+const MSR_STAR: u32 = 0xC000_0081;
+const MSR_LSTAR: u32 = 0xC000_0082;
+const MSR_FMASK: u32 = 0xC000_0084;
+
+/// Биты RFLAGS, сбрасываемые на входе в `syscall` (как в Linux):
+/// TF, IF, DF, IOPL, NT, AC. IF гасится, чтобы прерывание не пришло
+/// до переключения на kernel-стек.
+const SYSCALL_FMASK: u64 = 0x100 | 0x200 | 0x400 | 0x3000 | 0x4000 | 0x40000;
+
+/// Настраивает MSR для инструкции `syscall`.
+pub fn init_syscall_msr() {
+    use x86_64::registers::model_specific::Msr;
+
+    // CPUID.80000001H:EDX[11] — поддержка SYSCALL/SYSRET.
+    let cpuid = unsafe { core::arch::x86_64::__cpuid(0x8000_0001) };
+    if cpuid.edx & (1 << 11) == 0 {
+        crate::println!("SYSCALL: not supported by CPU, int 0x80 only");
+        return;
+    }
+
+    // SAFETY: WRMSR/RDMSR — привилегированные инструкции, выполняются
+    // из ring 0 при инициализации. MSR-адреса стандартные для x86_64.
+    unsafe {
+        let mut efer = Msr::new(MSR_EFER);
+        efer.write(efer.read() | 1); // EFER.SCE
+
+        // STAR[47:32] = kernel CS (SS = +8);
+        // STAR[63:48] = база user-селекторов: SYSRET даёт CS=+16, SS=+8.
+        // 0x23 + 16 = 0x33 (USER_CODE), 0x23 + 8 = 0x2b (USER_DATA).
+        let star = ((crate::gdt::KERNEL_CODE_SELECTOR as u64) << 32)
+            | ((crate::gdt::USER_CODE_SELECTOR as u64 - 16) << 48);
+        Msr::new(MSR_STAR).write(star);
+
+        Msr::new(MSR_LSTAR)
+            .write(syscall_entry_syscall as *const () as u64);
+        Msr::new(MSR_FMASK).write(SYSCALL_FMASK);
+    }
+}
+
+/// asm-обёртка инструкции `syscall`.
+///
+/// На входе (после CPU): RCX = RIP возврата, R11 = RFLAGS,
+/// RSP = user-стек, прерывания выключены (FMASK).
+///
+/// Строит на kernel-стеке IRET-фрейм и блок GPR в том же порядке, что
+/// и `syscall_entry` для int 0x80, поэтому дальше вызывается тот же
+/// `syscall_handler_rust`, а возврат — всегда `iretq` (он же корректно
+/// обрабатывает переключение на другой процесс из block/exit).
+#[unsafe(naked)]
+unsafe extern "C" fn syscall_entry_syscall() -> ! {
+    core::arch::naked_asm!(
+        // Переключаемся на kernel-стек, запомнив user-RSP.
+        "mov [rip + {saved_rsp}], rsp",
+        "lea rsp, [rip + {stack}]",
+        "add rsp, {stack_size}",
+        // IRET-фрейм: RIP, CS, RFLAGS, RSP, SS (сверху вниз).
+        "push {user_ss}",
+        "push qword ptr [rip + {saved_rsp}]",
+        "push r11",
+        "push {user_cs}",
+        "push rcx",
+        // Блок GPR — точно как в syscall_entry (int 0x80).
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rbx",
+        "push rbp",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov rdi, rsp",
+        "call {handler}",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rbp",
+        "pop rbx",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "iretq",
+        saved_rsp = sym SAVED_USER_RSP,
+        stack = sym SYSCALL_STACK,
+        stack_size = const SYSCALL_STACK_SIZE,
+        user_cs = const crate::gdt::USER_CODE_SELECTOR as u64,
+        user_ss = const crate::gdt::USER_DATA_SELECTOR as u64,
+        handler = sym syscall_handler_rust,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Безопасная работа с user-памятью вынесена в `crate::usercopy`.
 // ---------------------------------------------------------------------------
 
@@ -821,6 +967,23 @@ pub(crate) fn apply_process_switch(
     regs.r13 = info.r13;
     regs.r14 = info.r14;
     regs.r15 = info.r15;
+
+    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): база TLS (%fs).
+    // musl/mlibc держат в %fs pthread-структуру; ядро не использует %fs,
+    // поэтому при возврате в ring 3 FS_BASE должен принадлежать процессу.
+    // Сохраняем текущее значение в контекст текущего процесса (если
+    // переключаемся из user mode) и загружаем значение следующего.
+    {
+        let cur = x86_64::registers::model_specific::FsBase::read().as_u64();
+        crate::process_manager::set_current_fs_base(cur);
+        if info.fs_base != cur {
+            // SAFETY: wrmsr IA32_FS_BASE (0xC0000100) доступен из ring 0;
+            // значение — виртуальный адрес TLS-блока процесса.
+            x86_64::registers::model_specific::FsBase::write(
+                VirtAddr::new(info.fs_base),
+            );
+        }
+    }
 
     // Переключаем CR3 на P4 следующего процесса.
     unsafe {

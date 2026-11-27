@@ -20,6 +20,15 @@ static SYSINFO: &[u8] = include_bytes!("../user_programs/sysinfo.elf");
 static KEYBOARDD: &[u8] = include_bytes!("../user_programs/keyboardd.elf");
 static SERIALD: &[u8] = include_bytes!("../user_programs/seriald.elf");
 static SYSCALL_FULL: &[u8] = include_bytes!("../user_programs/syscall_full.elf");
+// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): тест инструкции syscall.
+static SYSCALL_INSN: &[u8] = include_bytes!("../user_programs/syscall_insn.elf");
+// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): статические бинарники
+// musl и mlibc. Каждый включается своей фичей cargo: так собираются
+// отдельные образы (boot-musl.iso / boot-mlibc.iso) без лишнего кода.
+#[cfg(feature = "libc-musl")]
+static HELLO_MUSL: &[u8] = include_bytes!("../user_programs/hello_musl.elf");
+#[cfg(feature = "libc-mlibc")]
+static HELLO_MLIBC: &[u8] = include_bytes!("../user_programs/hello_mlibc.elf");
 static USH: &[u8] = include_bytes!("../user_programs/ush.elf");
 
 /// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): содержимое /etc/motd.
@@ -72,6 +81,11 @@ fn create_bin_dir() -> FsNode {
     bin.add_child(Box::new(FsNode::file("keyboardd.elf", KEYBOARDD)));
     bin.add_child(Box::new(FsNode::file("seriald.elf", SERIALD)));
     bin.add_child(Box::new(FsNode::file("syscall_full.elf", SYSCALL_FULL)));
+    bin.add_child(Box::new(FsNode::file("syscall_insn.elf", SYSCALL_INSN)));
+    #[cfg(feature = "libc-musl")]
+    bin.add_child(Box::new(FsNode::file("hello_musl.elf", HELLO_MUSL)));
+    #[cfg(feature = "libc-mlibc")]
+    bin.add_child(Box::new(FsNode::file("hello_mlibc.elf", HELLO_MLIBC)));
     bin.add_child(Box::new(FsNode::file("ush.elf", USH)));
     bin
 }

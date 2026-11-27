@@ -28,6 +28,14 @@ build_init.sh
 # ISO и бинарник ядра (генерируются при сборке)
 /boot.iso
 iso/kernel.elf
+# Гибридный ISO: копия UEFI-образа Limine (копируется из limine-binary)
+iso/limine-uefi-cd.bin
+# Образы отдельных libc (артефакты ./make_iso.sh --libc=...)
+/boot-musl.iso
+/boot-mlibc.iso
+# Сторонние исходники и сборки libc (скачиваются/собираются локально):
+# musl, mlibc, linux-headers, кросс-тулчейн — в git не хранятся
+/third_party/
 # Диагностические артефакты Bochs и зондов (генерируются при запуске)
 bochs-gui.log
 bochs_gui_serial.log

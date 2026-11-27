@@ -1,112 +1,86 @@
 ================================================================
-DAY PLAN — 2026-11-27 (понедельник)
+DAY PLAN — 2026-11-28 (следующая сессия)
 Проект: malinka (my_kernel), ветка разработка
-Источник: plan.txt, раздел «ПЛАН РАБОТ» + запрос пользователя
-Лимит: 15 пунктов, суммарно 4 ч 45 мин
+Источник: итоги 2026-11-27 (musl и mlibc работают)
+Лимит: 15 пунктов, суммарно 5 ч
 ================================================================
 
-ПРАВИЛО СЕССИИ: перед началом прочитать day_plan.txt и plan.txt
-(см. п.0 и п.0.4 правил .kodaruls). Рассуждения — строго на русском.
-Все правки — по п.12 «ВСЕГДА ПИСАТЬ БЕЗОПАСНЫЙ КОД».
+ПРАВИЛО СЕССИИ: day_plan.txt и plan.txt прочитаны (п.0).
+Рассуждения — русский. Код — безопасный (п.12). Сборка ISO — fb.
+Диагностика — только serial-логи (п.9).
+
+СОСТОЯНИЕ
+---------
+- Работают: int 0x80 и syscall-инструкция (общий dispatch), auxv,
+  TLS (arch_prctl), set_tid_address, exit_group, FPU/SSE.
+- musl 1.2.5 (third_party/musl-out) и mlibc v6.3.1 (sysdeps/linux,
+  third_party/mlibc-out) собираются, hello_musl/hello_mlibc
+  запускаются в Bochs и завершаются кодом 0.
+- Образы: ./make_iso.sh --libc=musl|mlibc|both.
+- Стек user: 16 КиБ (4 страницы) + guard pages.
 
 ЦЕЛЬ ДНЯ
 --------
-1. Добавить ACPI poweroff (работает на реальном железе).
-2. Убрать упоминания эмуляторов из экранного вывода.
-3. Создать ветку прототип-малинка-0.0.1 (фиксация версии, уже сделано).
-4. Реализовать: постраничный help, syscall обновления ядра, shell-команда.
-5. Начать libk — единый модуль str/mem/spinlock/print.
-6. Зафиксировать syscall ABI (таблица номеров).
-
-СОСТОЯНИЕ НА НАЧАЛО
--------------------
-- A3 (терминальные удобства) — ЗАКРЫТО (2026-11-23)
-- Следующий этап по плану: A4 (pipe/dup2), но пользователь задал
-  новый приоритет: poweroff, версия, обновление ядра, libk.
-- Ветка «прототип-малинка-0.0.1» создана, HEAD зафиксирован.
-- poweroff: НЕТ (есть только reboot через порт 0xCF9 и hlt).
-- ACPI RSDP запрос Limine: НЕТ.
-- Постраничный help: НЕТ.
-- Обновление ядра (syscall + ATA write): НЕТ.
-- libk: НЕТ (код размазан по модулям).
-- ABI: syscall 40 номеров в src/syscall/mod.rs, но отдельного
-  документа/комментария-сводки нет.
+Проверить libc не на hello, а на реальной нагрузке: выявить и
+закрыть недостающие syscalls по фактическим логам.
 
 ПЛАН
 ----
-1. [15 мин] Проверить cargo check fb/no-fb до изменений.
+1. [10 мин] Перечитать plan.txt/my_kernel.log (раздел 2026-11-27).
 
-2. [30 мин] ACPI poweroff:
-   - src/acpi.rs: RsdpRequest (Limine), парсинг RSDP v1, поиск
-     таблиц XSDT, парсинг FADT, чтение RESET_REG (port или address).
-   - Написать poweroff(), вызвать из команды shell.
-   - fallback: порт 0xCF9 bit2 (chipset reset) — как reboot.
+2. [30 мин] Тест musl сложнее hello: static busybox (или printf +
+   malloc + getenv + time) → новый ELF в user_programs. Прогнать
+   `busybox echo`, `busybox ls`, `busybox sh -c '...'`.
 
-3. [20 мин] Убрать эмуляторы из экранного вывода:
-   - fs_initrd.rs: motd (сделано).
-   - shell.rs: "Reset or close Bochs to continue." → "System halted."
-   - shell.rs: "arrow_test - log all keyboard bytes (hex) to debug Bochs arrows"
-     → "arrow_test - log all keyboard bytes (hex)".
-   - main.rs: убрать Bochs-комментарии из welcome-вывода.
+3. [30 мин] Тест mlibc сложнее hello: та же программа (printf,
+   malloc, getenv, qsort) собрать с mlibc; прогнать.
 
-4. [20 мин] Постраничный help (src/shell.rs):
-   - Функция print_help_page() — разбивает вывод help по экрану
-     (rows-1 строк на страницу, "--More--" между страницами).
-   - Использует ioctl(0, TIOCGWINSZ) через terminal (аналог Pager).
-   - Если winsize недоступен — вывод без пагинации.
+4. [20 мин] tools/probe_libc.py: автоматический прогон обоих
+   образов (ls /bin, hello_musl, hello_mlibc, busybox, poweroff),
+   маркеры + exit-коды; чтобы не гонять команды вручную.
 
-5. [45 мин] Обновление ядра (syscall + ATA write):
-   - src/ata.rs: добавить write_sector/write_sectors (аналог read).
-   - src/syscall/mod.rs: SYS_UPDATE (1001) — обновить kernel на диске.
-   - src/syscall/update.rs: копировать ELF из user-буфера в буфер,
-     затем ATA write на secondary (btrfs-диск).
-   - shell-команда "update <file>" — запускает sys_update.
-   - ВАЖНО: пользователь просит "алгоритм обновления ядра с помощью
-     команд из shell, добавив их в стек вызовов на уровне ядра".
-     Это syscall #1001 + ATA write + shell-команда.
+5. [60 мин] Закрыть -ENOSYS по логам: вероятные кандидаты —
+   mprotect, rt_sigaction/rt_sigprocmask, futex, getrandom,
+   clock_gettime (vDSO нет — syscall), uname, readlink, prctl.
+   Реализовывать по одному, с проверкой аргументов (п.12).
 
-6. [45 мин] libk — единый модуль src/libk/:
-   - src/libk/mod.rs — публичная API.
-   - src/libk/str.rs: strlen, strcmp, strncmp, strcpy, strncpy,
-     atoi, itoa, strcat, strnlen (без аллокации).
-   - src/libk/mem.rs: memcpy, memset, memmove, memcmp, bzero.
-   - src/libk/spinlock.rs: Spinlock<T> (на основе spin::Mutex,
-     но с явным try_lock и spin).
-   - src/libk/print.rs: print_char, print_str, print_num, print_hex
-     (аналог terminal::TERMINAL, но standalone).
+6. [30 мин] mmap/brk: проверить malloc у musl и mlibc на
+   нескольких размерах (маленький из heap, большой через mmap);
+   при необходимости исправить флаги/учёт.
 
-7. [15 мин] Зафиксировать syscall ABI:
-   - Добавить в src/syscall/mod.rs документ-комментарий:
-     таблица всех номеров, соглашение о регистрах,
-     copy_from_user/to_user, errno-диапазон.
+7. [20 мин] mprotect для RELRO/стека (если запросит musl/mlibc):
+   менять права существующих страниц в user P4, W^X соблюдать.
 
-8. [30 мин] Выбор libc: musl vs relibc (исследование, НЕ своя прокладка).
-   - Проверить требования обеих к ядру (вектор syscall, TLS, auxv).
-   - Зафиксировать решение и список доработок ядра в plan.txt.
-   - Свою libc-прокладку не пишем (решение пользователя).
+8. [20 мин] Сигналы: минимальный rt_sigaction/rt_sigprocmask
+   (хранить маску в процессе) + kill→signal для Ctrl+C; иначе
+   busybox sh не сможет обрабатывать SIGINT.
 
-9. [20 мин] cargo check fb + no-fb, ./make_iso.sh (fb).
+9. [20 мин] Регресс: probe_ush (int 0x80), probe_session для
+   syscall_insn, оба libc-образа, poweroff.
 
-10. [10 мин] Обновить plan.txt (статус), дописать my_kernel.log.
+10. [20 мин] cargo check fb + no-fb, ./make_iso.sh (both),
+    ./make_iso.sh --libc=musl, --libc=mlibc.
 
-11. [10 мин] Коммит в ветку разработка.
+11. [15 мин] Обновить motd/help: упомянуть hello_musl/hello_mlibc
+    и различия образов (без эмуляторов в тексте).
 
-ИТОГО: 285 мин = 4 ч 45 мин
+12. [15 мин] my_kernel.log: запись о сессии; plan.txt: статус.
+
+13. [10 мин] Коммит в ветку разработка (если разрешено).
+
+ИТОГО: 300 мин = 5 ч ровно; п.7 и п.8 — только если реально
+потребуются (иначе запас).
 
 КРИТЕРИИ ГОТОВНОСТИ
 -------------------
-- poweroff работает на реальном железе (ACPI RESET_REG).
-- Экран не содержит упоминаний Bochs/VirtualBox/QEMU.
-- help с постраничной пагинацией.
-- syscall обновления ядра + shell-команда update.
-- libk: str/mem/spinlock/print — собрано, проверено.
-- ABI-таблица зафиксирована в коде.
-- userspace libc: _start + 6 syscalls.
-- cargo check fb + no-fb — OK.
-- ./make_iso.sh (fb) — OK.
+- busybox (или аналог) на musl выполняет echo/ls/sh без падений.
+- Та же программа на mlibc выполняет printf/malloc/qsort.
+- Новые syscalls покрыты проверками аргументов, логи без -ENOSYS
+  на использованных вызовах.
+- probe_ush и оба libc-образа — без регрессий.
+- cargo check fb/no-fb — 0 ошибок.
 
 ЕСЛИ ВРЕМЕНИ НЕ ХВАТИТ
 ----------------------
-Приоритет: п.2-3 (poweroff + чистка вывода) → п.4-5 (paginated help + update)
-→ п.6-8 (libk + ABI + libc). Без закреплённых probe п.9 считается
-невыполненным.
+Приоритет: п.2 → п.3 → п.4 → п.5 (только критичные syscalls) →
+п.9 → п.10. Сигналы и mprotect переносятся.

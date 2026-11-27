@@ -4867,3 +4867,108 @@ TLB shootdown → тест на 2 vCPU.
      перезапись корректна);
    - libk пока не подключён к старым модулям (каркас для перевода
      кода ядра на единые примитивы — следующий шаг).
+
+2026-11-27 (вечер): MUSL И MLIBC РАБОТАЮТ НА MALINKA
+-----------------------------------------------------
+НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6):
+
+1. syscall-инструкция (src/interrupts.rs):
+   - init_syscall_msr(): EFER.SCE, STAR (KERNEL_CODE<<32 |
+     0x23<<48), LSTAR=syscall_entry_syscall, FMASK=TF|IF|DF|
+     IOPL|NT|AC; проверка CPUID.80000001H:EDX[11].
+   - syscall_entry_syscall (naked): CPU кладёт return RIP в RCX,
+     RFLAGS в R11, RSP остаётся user. Обёртка сохраняет user-RSP
+     в SAVED_USER_RSP, переключается на статический SYSCALL_STACK
+     (16 КиБ), строит IRET-фрейм (SS,RSP,RFLAGS,CS,RIP) и блок
+     15 GPR — ровно как int 0x80. Далее общий
+     syscall_handler_rust/dispatch; возврат всегда iretq (корректен
+     и при переключении процесса из block/exit).
+   - Один общий стек безопасен: вытеснение из ring 0 запрещено,
+     вложенных syscall нет; при block/exit RSP уже в PCB/фрейме.
+
+2. FPU/SSE (src/main.rs): init_fpu_sse() — CR0.EM/TS=0, MP=1,
+   CR4.OSFXSR|OSXMMEXCPT_ENABLE=1. Без этого первая SSE-инструкция
+   musl (movq %rax,%xmm0 в __init_tls) давала #UD.
+
+3. Начальный стек: USER_STACK_SIZE был 4*1024 (одна страница!),
+   исправлено на 4*4096 = 16 КиБ. musl укладывался в одну
+   страницу, mlibc — нет (#PF на второй странице при init).
+
+4. Два образа (фичи cargo + make_iso.sh):
+   - libc-musl / libc-mlibc; default = fb + обе;
+   - ./make_iso.sh [no-fb] [--libc=musl|mlibc|both] →
+     boot-musl.iso / boot-mlibc.iso / boot.iso;
+   - fs_initrd: hello_musl.elf и hello_mlibc.elf под cfg(feature).
+
+5. Тестовые программы:
+   - user_programs/syscall_insn.asm — write+exit только через
+     syscall, проверяет возврат write (cmp rax, len);
+   - user_programs/hello_musl.c → hello_musl.elf (musl 1.2.5,
+     third_party/musl-out, musl-gcc -static);
+   - user_programs/hello_mlibc.c → hello_mlibc.elf (mlibc v6.3.1,
+     sysdeps/linux, meson cross-file, static non-PIE, crt1.o
+     mlibc + crtbegin/crtend gcc, strip).
+
+ПРОВЕРЕНО В BOCHS (serial, tools/probe_session.py):
+   - syscall_insn: «Hello via syscall instruction!», возврат write
+     верен, PID=1 exit(0);
+   - hello_musl: «Hello from musl static binary on Malinka!»,
+     argv[0]=/bin/hello_musl.elf, exit(0);
+   - hello_mlibc: «Hello from mlibc static binary on Malinka!»,
+     argv[0]=/bin/hello_mlibc.elf, exit(0);
+   - boot-musl.iso: в /bin только hello_musl.elf, работает;
+   - boot-mlibc.iso: в /bin только hello_mlibc.elf, работает;
+   - регресс probe_ush (int 0x80): все 17 маркеров (help, echo,
+     ls, run hello exit 0, Ctrl+C loop_a, cd/pwd, cat motd
+     --More--/End of message, exit, повторный ush, Ctrl+D);
+   - poweroff: ACPI S5, Bochs завершился.
+
+РЕШЕНИЕ ПО MLIBC (уточнение к плану):
+   Отдельный sysdeps/malinka НЕ понадобился. mlibc собран с
+   sysdeps/linux: его syscall-механизм — инструкция syscall и
+   Linux-номера, а ABI Malinka Linux-совместим. Это даёт максимум
+   совместимости без форка mlibc; ограничение — нереализованные
+   Linux-syscalls (signals/futex/rseq и т.п.) вернут -ENOSYS.
+   Использован mlibc v6.3.1: HEAD требует C++23 explicit object
+   parameter (gcc 14+), у нас gcc 13.3; frigg зафиксирован на
+   revision из wrap-файла.
+
+ОГРАНИЧЕНИЯ:
+   - mlibc/musl проверены на hello (write/exit/TLS/auxv); сложные
+     программы потребуют новых syscalls (mmap/brk/mprotect/
+     rt_sigaction/futex...);
+   - ISO с musl и mlibc различаются только набором /bin (ядро одно).
+
+2026-11-27 (позже): МУЛЬТИЗАГРУЗКА BIOS + UEFI В ОДНОМ ISO
+----------------------------------------------------------
+НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): make_iso.sh.
+- ISO теперь содержит ДВЕ записи El Torito:
+    1) BIOS: -b limine-cd.bin (limine-bios-cd.bin) + limine-bios.sys;
+    2) UEFI: -eltorito-alt-boot -e limine-uefi-cd.bin -no-emul-boot.
+  Ветка xorriso: --efi-boot limine-uefi-cd.bin -efi-boot-part
+  --efi-boot-image --protective-msdos-label (гибрид для USB-HDD).
+- limine-uefi-cd.bin (FAT12, 3 МБ, EFI/BOOT/BOOTX64.EFI и другие
+  архитектуры) копируется в iso/ при сборке.
+- limine.conf и kernel.elf НЕ дублируются в FAT: BOOTX64.EFI
+  содержит драйвер ISO9660 и ищет /limine.conf (проверено по
+  строкам бинарника), поэтому читает их прямо с ISO9660.
+
+ПРОВЕРЕНО:
+- isoinfo -d: defaultboot (BIOS, bootoff 33, Nsect 4);
+- boot catalog (сектор 32): после default entry идут section
+  header 0x91 (platform 0xEF = UEFI) и второй boot entry
+  (bootoff 45 = LBA limine-uefi-cd.bin, 0x18 секторов);
+- isoinfo -R: /limine-uefi-cd.bin в ISO, размер 3145728, LBA 45;
+- BIOS-загрузка гибридного ISO в Bochs: shell, hello_musl
+  (exit 0), poweroff (ACPI S5) — регрессий нет.
+
+НЕ ПРОВЕРЕНО (честно):
+- фактическая UEFI-загрузка: Bochs 3.1 не поддерживает UEFI
+  (правило 8 — только Bochs). Нужна реальная UEFI-машина или
+  флешка; запись на флешку стирает её содержимое — только с
+  согласия пользователя.
+- ветка xorriso не исполнялась: xorriso в системе не установлен.
+- Secure Boot: BOOTX64.EFI не подписан — загружаться будет только
+  с выключенным Secure Boot.
+
+

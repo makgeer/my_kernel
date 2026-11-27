@@ -26,10 +26,15 @@ path = "src/main.rs"
 #          Нужен для Bochs term-дисплея (ncurses), который не поддерживает
 #          графический 32bpp-режим ("32 bpp graphics mode not supported").
 #          Запуск: cargo build --release --no-default-features
+#   libc-musl  — включить в initrd /bin/hello_musl.elf (статический musl)
+#   libc-mlibc — включить в initrd /bin/hello_mlibc.elf (статический mlibc)
+# Оба образа собираются ./make_iso.sh --libc=musl|mlibc|both.
 [features]
-default = ["fb"]
+default = ["fb", "libc-musl", "libc-mlibc"]
 fb = []
 no-fb = []
+libc-musl = []
+libc-mlibc = []
 
 [profile.release]
 lto = true

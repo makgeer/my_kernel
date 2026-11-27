@@ -125,6 +125,10 @@ pub const SYS_GETUID: u64 = 102;
 pub const SYS_GETGID: u64 = 104;
 pub const SYS_GETPPID: u64 = 110;
 pub const SYS_GETTID: u64 = 186;
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): TLS и потоки (musl).
+pub const SYS_ARCH_PRCTL: u64 = 158;
+pub const SYS_SET_TID_ADDRESS: u64 = 218;
+pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_TIME: u64 = 201;
 pub const SYS_GETDENTS64: u64 = 217;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
@@ -287,6 +291,13 @@ pub fn dispatch(ctx: &mut SyscallContext) {
         SYS_GETPID => proc::sys_getpid(ctx),
         SYS_GETPPID => proc::sys_getppid(ctx),
         SYS_GETTID => proc::sys_gettid(ctx),
+        // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): musl-совместимость.
+        SYS_ARCH_PRCTL => proc::sys_arch_prctl(ctx),
+        SYS_SET_TID_ADDRESS => proc::sys_set_tid_address(ctx),
+        SYS_EXIT_GROUP => {
+            proc::sys_exit_group(ctx);
+            0
+        }
         SYS_EXIT => {
             proc::sys_exit(ctx);
             0

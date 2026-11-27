@@ -40,6 +40,8 @@ pub struct NextProcessInfo {
     pub ss: u64,
     pub rflags: u64,
     pub cr3: u64,
+    /// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): база TLS (%fs).
+    pub fs_base: u64,
 }
 
 /// Переключается на следующий готовый процесс после terminate_current.
@@ -82,6 +84,7 @@ pub fn switch_to_next_after_exit(next_idx: usize) -> NextProcessInfo {
             ss: proc.context.ss,
             rflags: proc.context.rflags,
             cr3: proc.p4_phys,
+            fs_base: proc.context.fs_base,
         }
     };
     pm.current = Some(next_idx);
@@ -255,6 +258,11 @@ pub struct ProcessContext {
     pub rflags: u64,
     // CR3 — физический адрес P4 таблицы процесса
     pub cr3: u64,
+    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): база TLS (%fs).
+    // musl/mlibc хранят в ней pthread-структуру (arch_prctl SET_FS).
+    // Поле добавлено В КОНЕЦ: asm context_switch читает поля по
+    // смещениям до cr3 и о новом поле не знает.
+    pub fs_base: u64,
 }
 
 /// IRET-фрейм на стеке после входа в interrupt handler.
@@ -325,6 +333,7 @@ impl ProcessContext {
             r8: 0, r9: 0, r10: 0, r11: 0,
             r12: 0, r13: 0, r14: 0, r15: 0,
             rip: 0, cs: 0, rsp: 0, ss: 0, rflags: 0, cr3: 0,
+            fs_base: 0,
         }
     }
 }
@@ -982,6 +991,7 @@ pub fn block_current_and_switch(
             ss:   proc.context.ss,
             rflags: proc.context.rflags,
             cr3:  proc.p4_phys,
+            fs_base: proc.context.fs_base,
         }
     };
 
@@ -1004,6 +1014,51 @@ pub fn current_pid() -> Option<usize> {
 /// Индекс слота текущего процесса (для fd-таблиц и mmap-состояния).
 pub fn current_slot() -> Option<usize> {
     interrupts::without_interrupts(|| PROCESS_MANAGER.lock().current)
+}
+
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): адрес clear_child_tid
+/// (set_tid_address #218). Потоков пока нет, но musl сохраняет его при
+/// старте; поле пригодится при появлении pthread.
+static mut CLEAR_CHILD_TID: u64 = 0;
+
+/// Запоминает адрес clear_child_tid для текущего процесса.
+pub fn set_clear_child_tid(addr: u64) {
+    interrupts::without_interrupts(|| unsafe {
+        CLEAR_CHILD_TID = addr;
+    });
+}
+
+/// Возвращает сохранённый адрес clear_child_tid.
+pub fn clear_child_tid() -> u64 {
+    interrupts::without_interrupts(|| unsafe { CLEAR_CHILD_TID })
+}
+
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): чтение/запись базы
+/// TLS (%fs) текущего процесса.
+///
+/// arch_prctl(#158) меняет FS_BASE в MSR; чтобы значение пережило
+/// переключение контекста, оно сохраняется в ProcessContext текущего
+/// слота (см. `save_current_fs_base`) и восстанавливается при
+/// переключении на процесс (`apply_process_switch`).
+pub fn set_current_fs_base(value: u64) {
+    interrupts::without_interrupts(|| {
+        let mut pm = PROCESS_MANAGER.lock();
+        if let Some(idx) = pm.current {
+            if let Some(p) = pm.processes[idx].as_mut() {
+                p.context.fs_base = value;
+            }
+        }
+    });
+}
+
+/// Возвращает сохранённую базу TLS текущего процесса (0 — ядро).
+pub fn current_fs_base() -> u64 {
+    interrupts::without_interrupts(|| {
+        let pm = PROCESS_MANAGER.lock();
+        pm.current
+            .and_then(|idx| pm.processes[idx].as_ref().map(|p| p.context.fs_base))
+            .unwrap_or(0)
+    })
 }
 
 /// Индекс слота процесса по PID.
@@ -1535,6 +1590,7 @@ pub fn yield_current_and_switch(
             ss: proc.context.ss,
             rflags: proc.context.rflags,
             cr3: proc.p4_phys,
+            fs_base: proc.context.fs_base,
         }
     };
 

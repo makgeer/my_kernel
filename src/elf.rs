@@ -92,6 +92,16 @@ pub struct ElfLoadResult {
     /// Загруженные PT_LOAD сегменты: (виртуальный адрес начала, размер).
     /// Используется для маппинга в kernel P4 перед переходом в ring 3.
     pub segments: Vec<(u64, u64), 8>,
+    /// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): данные для auxv.
+    /// Смещение таблицы program headers в файле (e_phoff).
+    pub phoff: u64,
+    /// Количество записей program headers (e_phnum).
+    pub phnum: u16,
+    /// Размер записи program header (e_phentsize).
+    pub phentsize: u16,
+    /// База загрузки: min(p_vaddr - p_offset) по PT_LOAD.
+    /// Для ET_EXEC обычно 0x400000; AT_PHDR = load_bias + phoff.
+    pub load_bias: u64,
 }
 
 /// Парсит и загружает ELF64 в адресное пространство процесса (P4).
@@ -183,6 +193,11 @@ pub fn load_elf(elf_bytes: &[u8], p4_phys: u64) -> Result<ElfLoadResult, &'stati
     // ── 9. Загрузка каждого PT_LOAD сегмента ──
     let mut loaded_segments = 0u32;
     let mut segments: Vec<(u64, u64), 8> = Vec::new();
+    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): база загрузки для
+    // AT_PHDR. Инициализируется первым PT_LOAD: для ET_EXEC это обычно
+    // p_vaddr - p_offset (например, 0x400000 при offset=0).
+    let mut load_bias: u64 = 0;
+    let mut have_bias = false;
 
     for i in 0..phnum {
         let phdr_offset = phoff + i * phentsize;
@@ -203,6 +218,15 @@ pub fn load_elf(elf_bytes: &[u8], p4_phys: u64) -> Result<ElfLoadResult, &'stati
         load_segment(elf_bytes, phdr, p4_phys)?;
         loaded_segments += 1;
 
+        // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): база загрузки —
+        // минимум (p_vaddr - p_offset) по сегментам. Для ET_EXEC с
+        // первым сегментом offset=0 это его p_vaddr (0x400000).
+        let bias = phdr.p_vaddr.wrapping_sub(phdr.p_offset);
+        if !have_bias || bias < load_bias {
+            load_bias = bias;
+            have_bias = true;
+        }
+
         // Запоминаем загруженный сегмент: (vaddr, memsz)
         if segments.push((phdr.p_vaddr, phdr.p_memsz)).is_err() {
             println!("ELF: WARNING: too many segments, ignoring");
@@ -218,6 +242,10 @@ pub fn load_elf(elf_bytes: &[u8], p4_phys: u64) -> Result<ElfLoadResult, &'stati
     Ok(ElfLoadResult {
         entry_point: ehdr.e_entry,
         segments,
+        phoff: ehdr.e_phoff,
+        phnum: ehdr.e_phnum,
+        phentsize: ehdr.e_phentsize,
+        load_bias,
     })
 }
 

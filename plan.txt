@@ -1401,3 +1401,268 @@ Proton — это не отдельная программа, это набор 
   - решение по libc: musl (см. раздел выше), relibc отложен.
   СЛЕДУЮЩИЙ ДЕНЬ: F0 (инварианты + сквозной сценарий) и F1
   (syscall-инструкция) — вход в musl-bootstrap.
+
+Их нельзя напрямую «скрестить» — это два конкурирующих, взаимоисключающих решения для одной задачи. rust-osdev/bootloader и Limine — это два разных загрузчика, каждый со своим протоколом передачи информации ядру. Ядро, написанное под API bootloader_api (структура BootInfo), не поймёт Limine, и наоборот.
+
+Реальный выбор стоит так: либо остаться на rust-osdev/bootloader, либо перейти на Limine и переписать слой получения boot-информации.
+
+Почему «скрестить» не получится технически
+rust-osdev/bootloader работает через entry_point! макрос и передаёт ядру готовую структуру bootloader_api::BootInfo . Limine работает иначе: он не вызывает функцию ядра напрямую с готовой структурой, а сканирует специальную секцию .limine_requests в ELF-файле ядра, находит там запросы (на карту памяти, framebuffer, HHDM и т.д.) и заполняет их ответами . Ядро должно само объявить эти статические запросы и потом прочитать ответы.
+
+Это два разных контракта. Один загрузчик не может «притвориться» другим без прослойки, которая эмулировала бы чужой протокол — а это бессмысленная работа.
+
+Если цель — перейти на Limine
+Судя по тому, что ты спрашиваешь про Limine, вероятно, тебя интересует именно он (возможно, из-за лучшей поддержки BIOS/UEFI «из коробки» или стабильности). В этом случае миграция выглядит так:
+
+1. Убрать зависимость от bootloader_api
+Удалить bootloader_api из Cargo.toml. Точка входа больше не оборачивается в entry_point!. Вместо этого — обычный #[no_mangle] pub extern "C" fn kmain() -> ! (или имя, указанное в линкер-скрипте как ENTRY).
+
+2. Добавить limine crate
+Это Rust-биндинги к протоколу Limine. В Cargo.toml добавляется limine = "0.6" (или актуальная версия) .
+
+3. Объявить запросы в секции .limine_requests
+Вместо того чтобы получать BootInfo как аргумент, ты объявляешь статические запросы. Например, для карты памяти:
+
+rust
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MEMMAP_REQUEST: MemmapRequest = MemmapRequest::new();
+И аналогично для framebuffer, HHDM, RSDP и всего, что тебе нужно от загрузчика .
+
+4. Переписать kernel_main
+Теперь ты не принимаешь &BootInfo, а сам опрашиваешь ответы:
+
+rust
+let memmap_resp = MEMMAP_REQUEST.get_response().expect("no memmap");
+let memmap = memmap_resp.entries();
+И дальше инициализируешь свои подсистемы (аллокатор, paging, APIC) на основе этих данных.
+
+5. Линкер-скрипт
+Limine требует, чтобы запросы лежали в специально отмеченной секции, а ядро было слинковано по модели static (без PIC). Нужен линкер-скрипт с ENTRY(kmain) и секциями .limine_requests между маркерами начала и конца . Также в .cargo/config.toml добавляется -C relocation-model=static -C code-model=kernel.
+
+6. Сборка ISO
+rust-osdev/bootloader умеет собирать образ сам через bootimage. С Limine образ собирается вручную или полуавтоматически: копируешь limine-bios.sys, limine-uefi-cd.bin, BOOTX64.EFI в структуру каталогов и вызываешь xorriso с нужными флагами . Есть утилита limage, которая автоматизирует это и даже поддерживает cargo run через QEMU , но она требует Linux (или WSL) и дополнительные зависимости.
+
+Если цель — остаться на rust-osdev/bootloader
+Тогда Limine просто не нужен. rust-osdev/bootloader уже поддерживает и BIOS, и UEFI, и даёт готовую BootInfo — ту самую унификацию, которую ты искал в прошлом вопросе . Его слабое место — он считается «экспериментальным», и некоторые вещи (например, настройка APIC вместо PIC на UEFI) могут требовать ручной работы. Но если текущая архитектура ядра уже завязана на bootloader_api::BootInfo, переход на Limine — это переписывание всего boot-слоя, а не «скрещивание».
+
+Краткий вывод
+«Скрестить» нельзя. Нужно выбрать:
+
+Остаться на rust-osdev/bootloader — меньше работы, если ядро уже работает и тебя устраивает его поддержка BIOS/UEFI.
+
+Перейти на Limine — потребует замены entry_point! на .limine_requests, переписывания kernel_main и настройки сборки ISO. Limine обычно хвалят за стабильность и активную разработку по сравнению с rust-osdev/bootloader , но это осознанный рефакторинг, а не гибрид.
+
+Если выберешь Limine, могу расписать конкретные шаги миграции под твою текущую структуру (какие именно запросы объявить, как заменить BootInfo-поля, как собрать ISO с BIOS+UEFI).
+
+Тогда, как на лимайн сделать тоже самое?
+Найдено 11 веб-страниц
+Чтобы сделать на Limine то же самое, что даёт rust-osdev/bootloader (единый контракт BootInfo для BIOS и UEFI), нужно перевернуть логику: не загрузчик передаёт тебе структуру, а ты сам объявляешь запросы, на которые Limine отвечает.
+
+Вот пошаговый план миграции.
+
+1. Точка входа: убрать entry_point!
+В rust-osdev/bootloader точка входа обёрнута макросом, который кодирует метаданные в ELF. В Limine это не нужно. Ты просто объявляешь обычную функцию, а линкер-скрипт указывает её как ENTRY:
+
+rust
+#[no_mangle]
+pub extern "C" fn kmain() -> ! {
+    // инициализация
+    loop { unsafe { core::arch::asm!("hlt") } }
+}
+В линкер-скрипте: ENTRY(kmain).
+
+2. BootInfo: заменить аргумент на статические запросы
+Раньше ты получал &BootInfo. Теперь ты объявляешь запросы в специальной секции, и Limine заполняет их ответами. Для ядра нужен crate limine (или limine-protocol).
+
+Пример для карты памяти, framebuffer и RSDP (то, что чаще всего нужно):
+
+rust
+use limine::request::{MemoryMapRequest, FramebufferRequest, RsdpRequest};
+
+#[used]
+#[link_section = ".limine_requests"]
+static MEMMAP: MemoryMapRequest = MemoryMapRequest::new();
+
+#[used]
+#[link_section = ".limine_requests"]
+static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
+
+#[used]
+#[link_section = ".limine_requests"]
+static RSDP: RsdpRequest = RsdpRequest::new();
+В kmain ты опрашиваешь их:
+
+rust
+let memmap = MEMMAP.get_response().expect("no memory map");
+let fb = FRAMEBUFFER.get_response().and_then(|r| r.framebuffers().first());
+let rsdp = RSDP.get_response().map(|r| r.address());
+Доступные запросы включают MemoryMapRequest, FramebufferRequest, HhdmRequest (higher-half direct map), RsdpRequest, EfiMemoryMapRequest и другие. Это и есть твой «унифицированный BootInfo» — ты сам решаешь, какие поля тебе нужны, и заполняешь свою структуру из ответов.
+
+3. Линкер-скрипт: секция .limine_requests
+Limine ищет запросы по маркерам начала и конца в ELF. В линкер-скрипте нужно выделить для них отдельную секцию до .text, чтобы они попали в загружаемый сегмент:
+
+ld
+PHDRS {
+    limine_requests PT_LOAD;
+    text PT_LOAD;
+    rodata PT_LOAD;
+    data PT_LOAD;
+}
+
+SECTIONS {
+    . = 0xffffffff80000000;
+
+    .limine_requests : {
+        KEEP(*(.limine_requests_start))
+        KEEP(*(.limine_requests))
+        KEEP(*(.limine_requests_end))
+    } :limine_requests
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .text : { *(.text .text.*) } :text
+    // ... rodata, data, bss
+}
+Это стандартный шаблон из OSDev wiki. Без правильных маркеров Limine не найдёт запросы и ядро не получит данные.
+
+4. Сборка ISO: BIOS + UEFI в одном образе
+Limine умеет делать гибридный ISO, который грузится и на BIOS, и на UEFI. Структура каталогов:
+
+text
+iso_root/
+├── boot/
+│   ├── myos              (твоё ядро)
+│   └── limine/
+│       ├── limine.conf
+│       ├── limine-bios.sys
+│       ├── limine-bios-cd.bin
+│       └── limine-uefi-cd.bin
+└── EFI/
+    └── BOOT/
+        └── BOOTX64.EFI
+Команда xorriso для сборки гибридного ISO:
+
+bash
+xorriso -as mkisofs -R -r -J \
+    -b boot/limine/limine-bios-cd.bin \
+    -no-emul-boot -boot-load-size 4 -boot-info-table \
+    -hfsplus -apm-block-size 2048 \
+    --efi-boot boot/limine/limine-uefi-cd.bin \
+    -efi-boot-part --efi-boot-image --protective-msdos-label \
+    iso_root -o image.iso
+
+limine bios-install image.iso
+limine bios-install нужен для того, чтобы прописать BIOS-загрузчик в MBR образа. UEFI-часть уже лежит в EFI/BOOT/BOOTX64.EFI.
+
+5. limine.conf: минимальная конфигурация
+Файл limine.conf кладётся в boot/limine/ (или в корень). Минимум для твоего ядра:
+
+text
+timeout: 0
+
+/MyOS
+    protocol: limine
+    kernel_path: boot():/boot/myos
+boot():/ означает «раздел, на котором лежит limine.conf». Если положил конфиг в boot/limine/, то boot():/ указывает на корень раздела, и путь к ядру будет boot():/boot/myos.
+
+6. Автоматизация (опционально)
+Если не хочешь вручную возиться с xorriso и скачиванием бинарников Limine, есть cargo-image-runner. Он умеет:
+
+Скачивать нужную версию Limine,
+
+Собирать гибридный ISO,
+
+Запускать в QEMU с UEFI/BIOS firmware.
+
+Конфигурация в Cargo.toml:
+
+toml
+[package.metadata.image-runner.boot]
+type = "hybrid"
+
+[package.metadata.image-runner.bootloader]
+kind = "limine"
+config-file = "limine.conf"
+И limine.conf с шаблонными переменными вроде {{EXECUTABLE_NAME}}. Это избавляет от ручной сборки, но добавляет зависимость.
+
+Что важно не забыть
+-C relocation-model=static и -C code-model=kernel в .cargo/config.toml — Limine загружает ядро по фиксированному адресу, PIE не подойдёт.
+
+CR4.PGE выключен при передаче управления — если хочешь использовать GLOBAL бит в page tables, включи PGE сам.
+
+Прерывания — Limine не настраивает PIC/APIC. Всё, что у тебя было в serial::init, timer::init и т.д., остаётся на тебе; Limine только загружает ядро и передаёт информацию о железе.
+
+По сути, переход на Limine — это замена «получить готовую структуру» на «объявить запросы и собрать структуру самому». Логика ядра после kmain не меняется.
+
+ОБНОВЛЕНИЕ (2026-11-27): MUSL + MLIBC — РАБОТАЮТ
+-------------------------------------------------
+- Syscall-инструкция: EFER.SCE, STAR/LSTAR/FMASK, отдельный
+  SYSCALL_STACK + общий dispatch с int 0x80 (iretq на возврате).
+- FPU/SSE включены (CR0/CR4) — без этого musl падал с #UD.
+- USER_STACK_SIZE исправлен: 4*1024 → 4*4096 (16 КиБ).
+- musl 1.2.5 собран в third_party/musl-out, hello_musl.elf работает.
+- mlibc v6.3.1 собран с sysdeps/linux (без форка): syscall-инструкция
+  + Linux-номера совместимы с ABI Malinka; hello_mlibc.elf работает.
+- Два образа: ./make_iso.sh --libc=musl|mlibc|both →
+  boot-musl.iso / boot-mlibc.iso / boot.iso (фичи libc-musl/libc-mlibc).
+- Проверено: syscall_insn, hello_musl, hello_mlibc (exit 0), оба
+  отдельных ISO, регресс probe_ush, poweroff.
+- Ограничение: сложным программам нужны недостающие Linux-syscalls
+  (mmap/brk/mprotect/signals/futex...). Следующий шаг — прогнать
+  busybox или реальную утилиту и закрыть -ENOSYS по факту.
+
+МУЛЬТИЗАГРУЗКА: ОДИН ОБРАЗ В BIOS И UEFI (2026-11-27)
+-----------------------------------------------------
+ЦЕЛЬ: один и тот же boot*.iso загружается и на legacy-BIOS, и на
+UEFI-машинах (Secure Boot выключен), без отдельных сборок.
+
+ФАКТЫ (проверено по файлам проекта):
+- Limine 12.5.2. В limine-binary/ есть всё необходимое:
+    limine-bios-cd.bin   — BIOS El Torito boot image (24 КиБ);
+    limine-bios.sys      — BIOS-загрузчик (кладётся в корень ISO);
+    limine-uefi-cd.bin   — FAT12-образ 3 МБ с EFI/BOOT/BOOTX64.EFI
+                           (и BOOTIA32/AA64/RISCV64/LOONGARCH64);
+    limine-bios-pxe.bin  — PXE-загрузчик (для сетевой загрузки).
+- BOOTX64.EFI содержит драйвер ISO9660 и ищет конфиг по путям
+  /limine.conf, /EFI/limine/limine.conf, /boot/limine/limine.conf.
+  Значит, limine.conf и kernel.elf читаются прямо с ISO9660 —
+  дублировать их внутрь FAT-образа не нужно.
+- genisoimage поддерживает -e (EFI boot image) и -eltorito-alt-boot;
+  xorriso в системе НЕ установлен; mkfs.vfat и mtools есть.
+- Bochs 3.1 не поддерживает UEFI: автотест UEFI в текущем окружении
+  невозможен. Проверка UEFI — структурная (isoinfo/mdir) плюс
+  реальное железо или флешка. OVMF/QEMU — только по согласованию
+  (правило 8: эмулятор строго Bochs).
+
+СДЕЛАНО:
+- make_iso.sh: в ISO добавляются ДВЕ записи El Torito:
+    1) BIOS: -b limine-cd.bin -no-emul-boot -boot-load-size 4
+       -boot-info-table;
+    2) UEFI: -eltorito-alt-boot -e limine-uefi-cd.bin -no-emul-boot.
+  Для xorriso — --efi-boot/--efi-boot-part/--efi-boot-image
+  --protective-msdos-label (последний флаг делает ISO гибридным,
+  пригодным для записи на USB-HDD).
+- limine-uefi-cd.bin копируется в iso/ при сборке.
+
+ПРОВЕРКА:
+1. isoinfo -d -i boot.iso — должны быть defaultboot (BIOS) И
+   alt boot (UEFI) заголовки El Torito.
+2. mdir -i limine-binary/limine-uefi-cd.bin ::/EFI/BOOT —
+   BOOTX64.EFI на месте.
+3. BIOS-регресс в Bochs: probe_session → shell → poweroff.
+4. UEFI: записать boot.iso на флешку (dd) и загрузиться на
+   реальной UEFI-машине; ожидаем меню Limine и shell Malinka.
+   Внимание: запись на флешку стирает её содержимое — только
+   по явному согласию.
+
+ОГРАНИЧЕНИЯ / СЛЕДУЮЩИЕ ШАГИ:
+- genisoimage не делает isohybrid: ISO грузится с CD/DVD и через
+  UEFI-El Torito, но для USB-HDD надёжнее xorriso с
+  --protective-msdos-label (ветка уже написана) либо isohybrid.
+- Secure Boot: подпись BOOTX64.EFI не выполнена — в BIOS/UEFI
+  Secure Boot должен быть выключен.
+- PXE (limine-bios-pxe.bin): требует DHCP/TFTP; отдельная задача.
+- Если нужен один файл для CD + USB + UEFI, ставить xorriso
+  (apt install xorriso) и собирать через его ветку.
+
+
