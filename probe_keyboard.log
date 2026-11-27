@@ -1,0 +1,83 @@
+vbe: Initialising...
+vbe: Version: 2.0
+vbe: OEM: Bochs VBE (C) 2002-2026 https://github.com/bochs-emu/VGABIOS
+vbe: Graphics vendor: LGPL VGABIOS Developers
+vbe: Product name: Bochs VBE Adapter
+vbe: Product revision: ID: vbe.c 2026-08-07
+edid: Success.
+vbe: EDID detected screen resolution of 1920x1200
+vbe: Found matching mode 0x144, attempting to set...
+vbe: Framebuffer address: 0xe0000000
+edid: Success.
+limine: Loading executable `boot():/kernel.elf`...
+limine: Physical base:   0x1f20a000
+limine: Virtual base:    0xffffffff80000000
+limine: Slide:           0x0
+limine: ELF entry point: 0xffffffff801f85b0
+limine: Base revision:   0
+limine: Requests count:  2
+limine: Top of HHDM:     0x100000000
+vbe: Initialising...
+vbe: Version: 2.0
+vbe: OEM: Bochs VBE (C) 2002-2026 https://github.com/bochs-emu/VGABIOS
+vbe: Graphics vendor: LGPL VGABIOS Developers
+vbe: Product name: Bochs VBE Adapter
+vbe: Product revision: ID: vbe.c 2026-08-07
+vbe: Requested resolution of 1024x768x32
+vbe: Found matching mode 0x144, attempting to set...
+vbe: Mode was already set, perfect!
+vbe: Framebuffer address: 0xe0000000
+edid: Success.
+paging: 1GiB pages are not supported!
+acpi: Found RSDP at 0xfa3f0
+acpi: "DMAR" not found
+acpi: Found RSDP at 0xfa3f0
+acpi: "IVRS" not found
+Heap initialized: 8192 KiB
+PMM initialized: 130956 frames total (511 MB), 127300 free (497 MB)
+Paging initialized: P4 at phys 0x000000001ffab000, HHDM offset 0xffff800000000000
+initrd: mounted /bin (13 files), /etc (1 files)
+ATA: secondary channel drive 0 present (btrfs disk)
+btrfs: superblock OK
+  root=0x1d2c000, chunk_root=0x1504000
+  nodesize=16384, sectorsize=4096
+  total_bytes=268435456
+btrfs: sys chunk logical=0x100 len=0x1500000 phys=0x1500000
+btrfs: chunk_root=0x1504000
+btrfs: chunk node 0x1504000 level=0 items=4
+btrfs:   item[0] obj=0x1 type=216 off=0x1 (manual: obj=0x1 type=216 off=0x1)
+btrfs:   item[1] obj=0x100 type=228 off=0xd00000 (manual: obj=0x100 type=228 off=0xd00000)
+btrfs:   CHUNK logical=0xd00000 len=0x800000 phys=0xd00000
+btrfs:   item[2] obj=0x100 type=228 off=0x1500000 (manual: obj=0x100 type=228 off=0x1500000)
+btrfs:   CHUNK logical=0x1500000 len=0x800000 phys=0x1500000
+btrfs:   item[3] obj=0x100 type=228 off=0x1d00000 (manual: obj=0x100 type=228 off=0x1d00000)
+btrfs:   CHUNK logical=0x1d00000 len=0x2000000 phys=0x2500000
+btrfs: chunk map loaded: 3 chunks
+btrfs: mounted successfully
+
+=== KERNEL START ===
+[BOOT] Serial initialized (COM1 @ 38400 baud)
+[BOOT] Rust runtime, no_std, higher-half kernel
+Framebuffer disabled (no-fb mode, text VGA only)
+Interrupts enabled
+=== KERNEL READY ===
+[BOOT] All subsystems initialized
+[BOOT] Entering shell (interactive mode)
+Commands: help, echo, clear, reboot, hlt
+
+Welcome to Malinka shell!
+Type 'help' for commands
+> test_keyboard
+[test_keyboard] decoding 10 scancode sequences
+  OK   abc (no shift, breaks ignored)
+  OK   LShift + a = A
+  OK   RShift + z = Z
+  OK   after break = z
+  OK   LShift + 1..0
+  OK   LShift + punctuation
+  OK   ctrl keys unaffected
+  OK   extended arrows
+  OK   break without make
+  OK   two shifts held, one released
+KEYBOARD OK
+> 

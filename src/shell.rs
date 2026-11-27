@@ -367,6 +367,7 @@ pub fn shell() {
                 println!("  run_syscall - ELF with read/write syscalls (multi-segment)");
                 println!("  run_multi  - run 2 processes (loop_a + loop_b) for preemptive scheduler test");
                 println!("  test_ipc   - run 2 processes (ipc_sender + ipc_receiver) for IPC test");
+                println!("  test_keyboard - self-test PS/2 scancode decoding (Shift, arrows)");
                 println!("  arrow_test - log all keyboard bytes (hex) to debug Bochs arrows");
                 println!("  ps         - list all processes (PID, state, name)");
                 println!("  kill <pid> - terminate a process by PID");
@@ -950,6 +951,14 @@ pub fn shell() {
                 // Ожидаемый вывод: "MSG1HELLOWORLD", затем возврат в shell.
                 crate::tests::test_ipc();
                 // test_ipc не возвращается (run_process noreturn).
+            }
+            // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): self-test Shift.
+            "test_keyboard" => {
+                // Разбор PS/2-скан-кодов (Shift, стрелки, break-коды) —
+                // через ту же decode_scancode, что вызывает IRQ1.
+                // serial-путь этот код не касается, поэтому probe-скрипты
+                // не могут его проверить: нужен вот такой self-test.
+                crate::tests::test_keyboard();
             }
             "arrow_test" => {
                 // Тест клавиатуры: читает stdin, печатает hex-байты.

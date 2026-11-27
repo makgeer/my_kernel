@@ -8,7 +8,7 @@ use x86_64::structures::paging::PhysFrame;
 use x86_64::structures::gdt::SegmentSelector;
 use x86_64::{PhysAddr, PrivilegeLevel, VirtAddr};
 use x86_64::registers::control::{Cr3, Cr3Flags};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 /// Счётчик тиков таймера — диагностика DOUBLE FAULT
 pub static TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
@@ -477,9 +477,93 @@ unsafe extern "C" fn timer_handler_naked() -> ! {
     );
 }
 
+/// Состояние модификатора Shift (PS/2 set-1 make/break коды).
+/// Разделяемое с прерываниями → только атомарные fetch_or/fetch_and
+/// (правило .kodaruls п.12: без «в лоб» read-modify-write).
+static SHIFT_STATE: AtomicU8 = AtomicU8::new(0);
+const SHIFT_L: u8 = 1 << 0; // 0x2A make / 0xAA break
+const SHIFT_R: u8 = 1 << 1; // 0x36 make / 0xB6 break
+
 /// Признак того, что предыдущий скан-код был префиксом 0xE0
 /// (extended scancode: стрелки, Home/End, Delete и т.п.).
 static EXTENDED_SCANCODE: AtomicBool = AtomicBool::new(false);
+
+/// Разбирает один скан-код PS/2 (набор set 1) в байты ввода.
+///
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): поддержка Shift.
+///
+/// Записывает в `out` до 4 байт и возвращает их число; 0 означает, что
+/// коду символ не соответствует — модификатор, break-код (отпускание)
+/// или неизвестная клавиша.
+///
+/// Состояние Shift обновляется по make/break-кодам 0x2A/0xAA (левый) и
+/// 0x36/0xB6 (правый). Оно разделяется с прерываниями, поэтому доступ
+/// только атомарными `fetch_or`/`fetch_and`/`load` (правило п.12).
+///
+/// Функция не обращается к портам и не печатает: её вызывает и
+/// обработчик IRQ1, и `tests::test_keyboard`. Так самопроверка гоняет
+/// ровно тот код, который работает в бою, а не его копию.
+pub fn decode_scancode(scancode: u8, out: &mut [u8; 4]) -> usize {
+    // Префикс extended-сканкода: сам по себе символом не является.
+    if scancode == 0xE0 {
+        EXTENDED_SCANCODE.store(true, Ordering::SeqCst);
+        return 0;
+    }
+
+    // Make/break модификатора Shift. Отпускание одного из двух снимает
+    // только свой бит — состояние другого сохраняется.
+    match scancode {
+        0x2A => {
+            SHIFT_STATE.fetch_or(SHIFT_L, Ordering::SeqCst);
+            return 0;
+        }
+        0x36 => {
+            SHIFT_STATE.fetch_or(SHIFT_R, Ordering::SeqCst);
+            return 0;
+        }
+        0xAA => {
+            SHIFT_STATE.fetch_and(!SHIFT_L, Ordering::SeqCst);
+            return 0;
+        }
+        0xB6 => {
+            SHIFT_STATE.fetch_and(!SHIFT_R, Ordering::SeqCst);
+            return 0;
+        }
+        _ => {}
+    }
+
+    // Extended-сканкод: стрелки приводим к тому же виду, в котором они
+    // приходят из serial (ESC [ A/B/C/D). Тогда shell разбирает стрелки
+    // единообразно независимо от источника ввода.
+    if EXTENDED_SCANCODE.swap(false, Ordering::SeqCst) {
+        let sequence: &[u8] = match scancode {
+            0x48 => b"\x1b[A", // Up
+            0x50 => b"\x1b[B", // Down
+            0x4D => b"\x1b[C", // Right
+            0x4B => b"\x1b[D", // Left
+            _ => b"",
+        };
+        let n = sequence.len().min(out.len());
+        out[..n].copy_from_slice(&sequence[..n]);
+        return n;
+    }
+
+    // Break-код печатной клавиши (make | 0x80) — символ не выдаём.
+    // Раньше такой код отсекался случайно (его не было в таблице);
+    // теперь проверка явная, чтобы правка таблицы не открыла дыру.
+    if scancode & 0x80 != 0 {
+        return 0;
+    }
+
+    let shift = SHIFT_STATE.load(Ordering::SeqCst) != 0;
+    match scancode_to_char(scancode, shift) {
+        Some(b) => {
+            out[0] = b;
+            1
+        }
+        None => 0,
+    }
+}
 
 extern "x86-interrupt" fn keyboard_handler(_stack_frame: InterruptStackFrame) {
     // Если IRQ1 заявлен user-space драйвером (keyboardd), ядро НЕ читает
@@ -494,49 +578,30 @@ extern "x86-interrupt" fn keyboard_handler(_stack_frame: InterruptStackFrame) {
     let mut port = Port::<u8>::new(0x60);
     let scancode = unsafe { port.read() };
 
-    // Префикс extended-сканкода: сам по себе символом не является.
-    if scancode == 0xE0 {
-        EXTENDED_SCANCODE.store(true, Ordering::SeqCst);
+    // Разбор — в decode_scancode (общий код с test_keyboard).
+    let mut bytes = [0u8; 4];
+    let n = decode_scancode(scancode, &mut bytes);
+    if n == 0 {
         outb(PIC1, 0x20);
         return;
     }
 
-    // Extended-сканкод: стрелки приводим к тому же виду, в котором они
-    // приходят из serial (ESC [ A/B/C/D). Тогда shell разбирает стрелки
-    // единообразно независимо от источника ввода.
-    if EXTENDED_SCANCODE.swap(false, Ordering::SeqCst) {
-        let sequence: &[u8] = match scancode {
-            0x48 => b"\x1b[A", // Up
-            0x50 => b"\x1b[B", // Down
-            0x4D => b"\x1b[C", // Right
-            0x4B => b"\x1b[D", // Left
-            _ => &[],
-        };
-        if !sequence.is_empty() {
-            let mut buffer = KEYBOARD_BUFFER.lock();
-            for &b in sequence {
-                if buffer.push(b).is_err() {
-                    break;
-                }
-            }
-        }
-        outb(PIC1, 0x20);
-        return;
-    }
-
-    let c = scancode_to_char(scancode);
-
-    if let Some(c) = c {
+    {
         let mut buffer = KEYBOARD_BUFFER.lock();
         // FIFO: push добавляет в конец
-        if buffer.push(c as u8).is_err() {
-            // Если буфер переполнен — символ теряется, но не ломает систему
-            crate::println!("Keyboard buffer overflow, dropped scancode: 0x{:02x}", scancode);
+        for &b in &bytes[..n] {
+            if buffer.push(b).is_err() {
+                // Если буфер переполнен — символ теряется, но не ломает систему
+                crate::println!(
+                    "Keyboard buffer overflow, dropped scancode: 0x{:02x}",
+                    scancode
+                );
+                break;
+            }
         }
-        drop(buffer);
-        // Разбудить процессы, ожидающие ввод (read fd=0).
-        crate::process_manager::wake_console_readers();
     }
+    // Разбудить процессы, ожидающие ввод (read fd=0).
+    crate::process_manager::wake_console_readers();
 
     outb(PIC1, 0x20);
 }
@@ -892,37 +957,46 @@ fn kernel_return_to_shell() -> ! {
     loop {}
 }
 
-fn scancode_to_char(scancode: u8) -> Option<char> {
+fn scancode_to_char(scancode: u8, shift: bool) -> Option<u8> {
     // Управляющие клавиши — специальные коды (не печатные символы).
-    // Shell различает их по этим значениям.
+    // Shift на них не влияет.
     match scancode {
         // Enter
-        0x1C => return Some('\n'),
+        0x1C => return Some(b'\n'),
         // Backspace
-        0x0E => return Some('\u{8}'),
+        0x0E => return Some(0x08),
         // Escape
-        0x01 => return Some('\u{1b}'),
+        0x01 => return Some(0x1b),
         // Tab
-        0x0F => return Some('\u{9}'),
+        0x0F => return Some(b'\t'),
         _ => {}
     }
-    // Печатные символы US-раскладки (без Shift). Нижний регистр.
-    let c = match scancode {
-        0x1E => 'a', 0x30 => 'b', 0x2E => 'c', 0x20 => 'd', 0x12 => 'e',
-        0x21 => 'f', 0x22 => 'g', 0x23 => 'h', 0x17 => 'i', 0x24 => 'j',
-        0x25 => 'k', 0x26 => 'l', 0x32 => 'm', 0x31 => 'n', 0x18 => 'o',
-        0x19 => 'p', 0x10 => 'q', 0x13 => 'r', 0x1F => 's', 0x14 => 't',
-        0x16 => 'u', 0x2F => 'v', 0x11 => 'w', 0x2D => 'x', 0x15 => 'y',
-        0x2C => 'z',
-        0x02 => '1', 0x03 => '2', 0x04 => '3', 0x05 => '4', 0x06 => '5',
-        0x07 => '6', 0x08 => '7', 0x09 => '8', 0x0A => '9', 0x0B => '0',
-        // Знаки препинания (без Shift)
-        0x29 => '`', 0x0C => '-', 0x0D => '=', 0x1A => '[', 0x1B => ']',
-        0x2B => '\\', 0x27 => ';', 0x28 => '\'', 0x33 => ',', 0x34 => '.',
-        0x35 => '/',
-        // Пробел
-        0x39 => ' ',
+    // Печатные символы US-раскладки.
+    // Возвращает кортеж: (без Shift, с Shift).
+    let (lower, upper): (u8, u8) = match scancode {
+        // Буквы
+        0x1E => (b'a', b'A'), 0x30 => (b'b', b'B'), 0x2E => (b'c', b'C'),
+        0x20 => (b'd', b'D'), 0x12 => (b'e', b'E'), 0x21 => (b'f', b'F'),
+        0x22 => (b'g', b'G'), 0x23 => (b'h', b'H'), 0x17 => (b'i', b'I'),
+        0x24 => (b'j', b'J'), 0x25 => (b'k', b'K'), 0x26 => (b'l', b'L'),
+        0x32 => (b'm', b'M'), 0x31 => (b'n', b'N'), 0x18 => (b'o', b'O'),
+        0x19 => (b'p', b'P'), 0x10 => (b'q', b'Q'), 0x13 => (b'r', b'R'),
+        0x1F => (b's', b'S'), 0x14 => (b't', b'T'), 0x16 => (b'u', b'U'),
+        0x2F => (b'v', b'V'), 0x11 => (b'w', b'W'), 0x2D => (b'x', b'X'),
+        0x15 => (b'y', b'Y'), 0x2C => (b'z', b'Z'),
+        // Цифры: 1! 2@ 3# 4$ 5% 6^ 7& 8* 9( 0)
+        0x02 => (b'1', b'!'), 0x03 => (b'2', b'@'), 0x04 => (b'3', b'#'),
+        0x05 => (b'4', b'$'), 0x06 => (b'5', b'%'), 0x07 => (b'6', b'^'),
+        0x08 => (b'7', b'&'), 0x09 => (b'8', b'*'), 0x0A => (b'9', b'('),
+        0x0B => (b'0', b')'),
+        // Знаки препинания
+        0x29 => (b'`', b'~'), 0x0C => (b'-', b'_'), 0x0D => (b'=', b'+'),
+        0x1A => (b'[', b'{'), 0x1B => (b']', b'}'), 0x2B => (b'\\', b'|'),
+        0x27 => (b';', b':'), 0x28 => (b'\'', b'"'), 0x33 => (b',', b'<'),
+        0x34 => (b'.', b'>'), 0x35 => (b'/', b'?'),
+        // Пробел — Shift не меняет
+        0x39 => (b' ', b' '),
         _ => return None,
     };
-    Some(c)
+    Some(if shift { upper } else { lower })
 }

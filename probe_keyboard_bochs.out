@@ -1,0 +1,7 @@
+00000000000i[      ] BXSHARE not set. using compile time default '/tmp/bochs-3.1-out/share/bochs'
+00000000000i[      ] reading configuration from bochsrc.bxrc
+00000000000e[      ] bochsrc.bxrc:34: ataX-master/slave CHS set to 0/0/0 - autodetection enabled
+00000000000i[      ] installing nogui module as the Bochs GUI
+00000000000i[      ] using log file bochs.log
+com1: waiting for client to connect (host:localhost, port:8888)
+client connected

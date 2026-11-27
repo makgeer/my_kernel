@@ -34,7 +34,7 @@ wait4 с WNOHANG; ush получает Ctrl+C/Ctrl+D, cd/pwd, пагинацию
 1. [05 мин] Прочитать day_plan.txt и plan.txt, сверить статус с
    my_kernel.log (последняя запись 2026-11-19 — правила).
 
-2. [20 мин] Точка отсчёта: ./make_iso.sh no-fb, затем
+2. [20 мин] Точка отсчёта: ./make_iso.sh (fb/GUI), затем
    python3 tools/probe_ush.py и tools/probe_syscall.py.
    Зафиксировать: оба дают RESULT: OK до начала правок.
 
@@ -74,7 +74,7 @@ wait4 с WNOHANG; ush получает Ctrl+C/Ctrl+D, cd/pwd, пагинацию
    пагинация длинного вывода. Должно дать RESULT: OK.
 
 10. [15 мин] Регресс: cargo check в fb и в no-fb (п.12), затем
-    ./make_iso.sh no-fb + probe_ush.py + probe_syscall.py.
+    ./make_iso.sh (fb/GUI) + probe_ush.py + probe_syscall.py.
 
 11. [15 мин] Обновить plan.txt (статус A3 → выполнено/остатки) и
     дописать запись в my_kernel.log: что сделано, какие

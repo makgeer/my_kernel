@@ -433,7 +433,15 @@ python3 tools/probe_fb.py --serial-only   # Bochs nogui + COM1 socket
 - **IST-стеки**: `DOUBLE_FAULT_STACK` (16 КБ), `TIMER_STACK` (8 КБ), `KEYBOARD_STACK` (8 КБ)
 - **#PF handler**: диагностика (CR2, RIP, CS/SS, RFLAGS); при PF в user mode — kernel_panic
 - **syscall int 0x80**: asm-обёртка `syscall_entry` (naked) сохраняет все GPR → `syscall_handler_rust` → `syscall::dispatch` (Linux-совместимые номера, 6 аргументов, `-errno`)
-- **Клавиатура**: US-раскладка (нижний регистр), буфер `heapless::Vec<u8, 256>`
+- **Клавиатура**: US-раскладка с поддержкой Shift (make/break 0x2A/0xAA
+  левый, 0x36/0xB6 правый; состояние — `AtomicU8`, обновляется атомарно,
+  т.к. разделяется с прерываниями), буфер `heapless::Vec<u8, 256>`.
+  Разбор вынесен в `interrupts::decode_scancode()`, которую вызывают и
+  обработчик IRQ1, и self-test `test_keyboard` — проверка гоняет боевой код.
+  Break-коды печатных клавиш отбрасываются явно (`scancode & 0x80`).
+  Caps Lock и Alt не реализованы. Самопроверка: `test_keyboard` в kernel
+  shell (`tools/probe_keyboard.py` → `KEYBOARD OK`); serial-путь (COM1)
+  разбор скан-кодов минует — там приходят готовые ASCII-байты.
 
 ### Планировщик
 
