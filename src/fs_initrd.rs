@@ -52,7 +52,7 @@ Welcome to Malinka OS\n\
     - no kernel signals: Ctrl+C is done by ush\n\
     - cwd is stored in the shell, not in the kernel\n\
 \n\
-  Verified on: Bochs (primary), VirtualBox (secondary)\n\
+  Platform: bare metal x86_64 (ACPI poweroff supported)\n\
 ======================================================\n\
 End of message\n\
 ";

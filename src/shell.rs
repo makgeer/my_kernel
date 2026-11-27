@@ -347,38 +347,74 @@ pub fn shell() {
 
         match cmd {
             "help" => {
-                println!("Commands:");
-                println!("  help    - show this help");
-                println!("  echo    - echo a line");
-                println!("  clear   - clear the screen");
-                println!("  reboot  - reboot the system (aliases: rb, rebut)");
-                println!("  hlt     - halt the CPU");
-                println!("  exit    - stop the system and leave the shell");
-                println!("  about   - about this kernel");
-                println!("  tasks   - run the task scheduler demo");
-                println!("  cursor  - show terminal cursor position");
-                println!("  color   - 16-color palette demo (ANSI SGR)");
-                println!("  test_alloc - test heap allocator (Box/Vec/String)");
-                println!("  test_pmm  - test physical memory manager (alloc/dealloc frames)");
-                println!("  test_paging - test page mapping (map/unmap/translate)");
-                println!("  test_process - create user process (P4, code, stack)");
-                println!("  run_user   - create and run user process in ring 3");
-                println!("  run_elf    - load and run ELF64 user program (ring 3)");
-                println!("  run_syscall - ELF with read/write syscalls (multi-segment)");
-                println!("  run_multi  - run 2 processes (loop_a + loop_b) for preemptive scheduler test");
-                println!("  test_ipc   - run 2 processes (ipc_sender + ipc_receiver) for IPC test");
-                println!("  test_keyboard - self-test PS/2 scancode decoding (Shift, arrows)");
-                println!("  arrow_test - log all keyboard bytes (hex) to debug Bochs arrows");
-                println!("  ps         - list all processes (PID, state, name)");
-                println!("  kill <pid> - terminate a process by PID");
-                println!("  ls         - list files in VFS (initrd)");
-                println!("  cat <file> - print file contents");
-                println!("  run <file> - load and run ELF program from VFS");
-                println!("  ush        - start user-space shell (ring 3)");
-                println!("  btrfs      - show btrfs disk status (ATA secondary)");
-                println!("  btrfs-ls [path] - list btrfs directory");
-                println!("  btrfs-cat <path> - print btrfs file contents");
-                println!("  font [name|auto] - list/select built-in system fonts");
+                // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): постраничный
+                // вывод справки. Высота экрана — 25 строк (terminal.rs);
+                // страница — 24 строки, "--More--" не съедает последнюю.
+                const PAGE_ROWS: usize = 24;
+                let lines: &[&str] = &[
+                    "Commands:",
+                    "  help    - show this help",
+                    "  echo    - echo a line",
+                    "  clear   - clear the screen",
+                    "  reboot  - reboot the system (aliases: rb, rebut)",
+                    "  poweroff - power off (aliases: off, shutdown)",
+                    "  hlt     - halt the CPU",
+                    "  exit    - stop the system and leave the shell",
+                    "  about   - about this kernel",
+                    "  tasks   - run the task scheduler demo",
+                    "  cursor  - show terminal cursor position",
+                    "  color   - 16-color palette demo (ANSI SGR)",
+                    "  test_alloc - test heap allocator (Box/Vec/String)",
+                    "  test_pmm  - test physical memory manager (alloc/dealloc frames)",
+                    "  test_paging - test page mapping (map/unmap/translate)",
+                    "  test_process - create user process (P4, code, stack)",
+                    "  run_user   - create and run user process in ring 3",
+                    "  run_elf    - load and run ELF64 user program (ring 3)",
+                    "  run_syscall - ELF with read/write syscalls (multi-segment)",
+                    "  run_multi  - run 2 processes (loop_a + loop_b) for preemptive",
+                    "  test_ipc   - run 2 processes (ipc_sender + ipc_receiver)",
+                    "  test_keyboard - self-test PS/2 scancode decoding (Shift, arrows)",
+                    "  arrow_test - log all keyboard bytes (hex)",
+                    "  ps         - list all processes (PID, state, name)",
+                    "  kill <pid> - terminate a process by PID",
+                    "  ls         - list files in VFS (initrd)",
+                    "  cat <file> - print file contents",
+                    "  run <file> - load and run ELF program from VFS",
+                    "  ush        - start user-space shell (ring 3)",
+                    "  btrfs      - show btrfs disk status (ATA secondary)",
+                    "  btrfs-ls [path] - list btrfs directory",
+                    "  btrfs-cat <path> - print btrfs file contents",
+                    "  font [name|auto] - list/select built-in system fonts",
+                ];
+                let mut drawn = 0usize;
+                let mut stopped = false;
+                for line in lines {
+                    if stopped {
+                        break;
+                    }
+                    println!("{}", line);
+                    drawn += 1;
+                    if drawn >= PAGE_ROWS {
+                        print!("--More--");
+                        loop {
+                            match read_key() {
+                                Ok('\n') | Ok('\r') | Ok(' ') => {
+                                    // Стереть подсказку и вернуть курсор
+                                    // в начало той же строки.
+                                    print!("\r                \r");
+                                    break;
+                                }
+                                Ok('q') | Ok('\u{3}') => {
+                                    println!();
+                                    stopped = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        drawn = 0;
+                    }
+                }
             }
             "about" => {
                 println!("Malinka v0.1.0");
@@ -410,6 +446,18 @@ pub fn shell() {
                     }
                 }
             }
+            // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): диагностика
+            // ACPI — RSDP, RSDT/XSDT, FADT, SLP_TYP. Только чтение.
+            "acpi" => {
+                crate::acpi::debug_dump();
+            }
+            // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): выключение
+            // питания через ACPI S5 (src/acpi.rs). В отличие от reboot
+            // (сброс), poweroff переводит платформу в soft-off.
+            "poweroff" | "off" | "shutdown" => {
+                println!("Powering off (ACPI S5)...");
+                crate::acpi::poweroff();
+            }
             "hlt" => {
                 println!("Halting CPU...");
                 loop {
@@ -421,7 +469,7 @@ pub fn shell() {
                 // остановку системы. cli+hlt не реагирует на прерывания,
                 // поэтому CPU гарантированно остаётся остановленным.
                 println!("Exiting shell — system halted.");
-                println!("Reset or close Bochs to continue.");
+                println!("System halted. Power off or reset the machine.");
                 loop {
                     unsafe { core::arch::asm!("cli", "hlt"); }
                 }
@@ -1139,6 +1187,25 @@ pub fn shell() {
                         }
                         None => {
                             println!("  btrfs-ls: '{}' not found or not a directory", path);
+                        }
+                    }
+                } else if cmd == "kupdate" || cmd.starts_with("kupdate ") {
+                    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6):
+                    // обновление ядра. Образ читается из VFS (initrd),
+                    // проверяется как ELF64 x86_64 и пишется в
+                    // staging-область на диске (src/update.rs).
+                    let path = if cmd.len() > 8 { cmd[8..].trim() } else { "" };
+                    if path.is_empty() {
+                        println!("Usage: kupdate <path>");
+                        println!("  Validate ELF64 x86_64 image and write it");
+                        println!("  to the update staging area on the disk.");
+                    } else {
+                        match crate::update::update_from_vfs(path) {
+                            Ok(()) => {
+                                println!("kupdate: '{}' written to staging area", path);
+                                println!("  Reboot to apply (bootloader support required).");
+                            }
+                            Err(e) => println!("kupdate: failed: {}", e.as_str()),
                         }
                     }
                 } else if cmd.starts_with("btrfs-cat ") {

@@ -1,102 +1,112 @@
 ================================================================
-DAY PLAN — 2026-11-19 (четверг)
+DAY PLAN — 2026-11-27 (понедельник)
 Проект: malinka (my_kernel), ветка разработка
-Источник: plan.txt, разделы «ПЛАН РАБОТ» и «ЭТАП A → A3»
-Лимит: 12 пунктов, суммарно 5 ч 00 мин
+Источник: plan.txt, раздел «ПЛАН РАБОТ» + запрос пользователя
+Лимит: 15 пунктов, суммарно 4 ч 45 мин
 ================================================================
 
 ПРАВИЛО СЕССИИ: перед началом прочитать day_plan.txt и plan.txt
-(см. п.0 и п.0.4 правил). Рассуждения — строго на русском.
+(см. п.0 и п.0.4 правил .kodaruls). Рассуждения — строго на русском.
 Все правки — по п.12 «ВСЕГДА ПИСАТЬ БЕЗОПАСНЫЙ КОД».
 
 ЦЕЛЬ ДНЯ
 --------
-Закрыть этап A3 — терминальные удобства. Ядро получает poll(7) и
-wait4 с WNOHANG; ush получает Ctrl+C/Ctrl+D, cd/pwd, пагинацию и
-чтение /etc/motd. Каждый пункт заканчивается работающей сборкой.
+1. Добавить ACPI poweroff (работает на реальном железе).
+2. Убрать упоминания эмуляторов из экранного вывода.
+3. Создать ветку прототип-малинка-0.0.1 (фиксация версии, уже сделано).
+4. Реализовать: постраничный help, syscall обновления ядра, shell-команда.
+5. Начать libk — единый модуль str/mem/spinlock/print.
+6. Зафиксировать syscall ABI (таблица номеров).
 
-СОСТОЯНИЕ НА НАЧАЛО (проверено сегодня, не по памяти)
------------------------------------------------------
-- SYS_POLL=7 в ядре НЕТ (ни константы, ни обработчика).
-- sys_wait4 (proc.rs:73) читает только arg0/arg1; arg3 (options)
-  игнорируется → при живом ребёнке всегда ctx.block(Child).
-- sys_getcwd (fs.rs:624) возвращает захардкоженный b"/\0";
-  sys_chdir проверяет каталог, но cwd не хранит.
-- TIOCGWINSZ (ioctl.rs:10) и winsize() в user/src/sys.rs — ЕСТЬ.
-- user/src/bin/ush.rs: help/echo/clear/about/pid/ls/cat/run/exit;
-  команд cd/pwd нет, пагинации нет, Ctrl+C/Ctrl+D нет.
-- src/fs_initrd.rs монтирует только /bin (13 файлов); /etc нет.
-- tools/probe_ush.py: 7 шагов, все «RESULT: OK» в Nov 15.
-- 5 локальных коммитов впереди origin/разработка.
+СОСТОЯНИЕ НА НАЧАЛО
+-------------------
+- A3 (терминальные удобства) — ЗАКРЫТО (2026-11-23)
+- Следующий этап по плану: A4 (pipe/dup2), но пользователь задал
+  новый приоритет: poweroff, версия, обновление ядра, libk.
+- Ветка «прототип-малинка-0.0.1» создана, HEAD зафиксирован.
+- poweroff: НЕТ (есть только reboot через порт 0xCF9 и hlt).
+- ACPI RSDP запрос Limine: НЕТ.
+- Постраничный help: НЕТ.
+- Обновление ядра (syscall + ATA write): НЕТ.
+- libk: НЕТ (код размазан по модулям).
+- ABI: syscall 40 номеров в src/syscall/mod.rs, но отдельного
+  документа/комментария-сводки нет.
 
 ПЛАН
 ----
-1. [05 мин] Прочитать day_plan.txt и plan.txt, сверить статус с
-   my_kernel.log (последняя запись 2026-11-19 — правила).
+1. [15 мин] Проверить cargo check fb/no-fb до изменений.
 
-2. [20 мин] Точка отсчёта: ./make_iso.sh (fb/GUI), затем
-   python3 tools/probe_ush.py и tools/probe_syscall.py.
-   Зафиксировать: оба дают RESULT: OK до начала правок.
+2. [30 мин] ACPI poweroff:
+   - src/acpi.rs: RsdpRequest (Limine), парсинг RSDP v1, поиск
+     таблиц XSDT, парсинг FADT, чтение RESET_REG (port или address).
+   - Написать poweroff(), вызвать из команды shell.
+   - fallback: порт 0xCF9 bit2 (chipset reset) — как reboot.
 
-3. [25 мин] A3.2 — wait4 с WNOHANG (ядро): читать arg(3) как
-   options; если WNOHANG и завершённого ребёнка нет — вернуть 0
-   БЕЗ ctx.block. Проверить, что обычный вызов (options=0)
-   блокируется как раньше и что ush/run не сломались.
+3. [20 мин] Убрать эмуляторы из экранного вывода:
+   - fs_initrd.rs: motd (сделано).
+   - shell.rs: "Reset or close Bochs to continue." → "System halted."
+   - shell.rs: "arrow_test - log all keyboard bytes (hex) to debug Bochs arrows"
+     → "arrow_test - log all keyboard bytes (hex)".
+   - main.rs: убрать Bochs-комментарии из welcome-вывода.
 
-4. [60 мин] A3.1 — poll (SYS_POLL=7): структура pollfd{fd,events,
-   revents} в ядре и в user/src/sys.rs. POLLIN для fd 0 через
-   console::try_read (неблокирующий опрос), таймаут 0. Указатель
-   на массив pollfd проверять user_range_valid + copy_from_user,
-   длину — через checked_mul (размер записи), без переполнения.
+4. [20 мин] Постраничный help (src/shell.rs):
+   - Функция print_help_page() — разбивает вывод help по экрану
+     (rows-1 строк на страницу, "--More--" между страницами).
+   - Использует ioctl(0, TIOCGWINSZ) через terminal (аналог Pager).
+   - Если winsize недоступен — вывод без пагинации.
 
-5. [45 мин] A3.3 — Ctrl+C/Ctrl+D в ush: в цикле ожидания ребёнка
-   опрос poll(stdin, 0) + wait4(pid, ..., WNOHANG). Ctrl+C →
-   kill(pid) и строка "^C", строка не теряется; Ctrl+D на пустой
-   строке → exit(0). Зависит от п.3 и п.4.
+5. [45 мин] Обновление ядра (syscall + ATA write):
+   - src/ata.rs: добавить write_sector/write_sectors (аналог read).
+   - src/syscall/mod.rs: SYS_UPDATE (1001) — обновить kernel на диске.
+   - src/syscall/update.rs: копировать ELF из user-буфера в буфер,
+     затем ATA write на secondary (btrfs-диск).
+   - shell-команда "update <file>" — запускает sys_update.
+   - ВАЖНО: пользователь просит "алгоритм обновления ядра с помощью
+     команд из shell, добавив их в стек вызовов на уровне ядра".
+     Это syscall #1001 + ATA write + shell-команда.
 
-6. [35 мин] A3.4 — cd/pwd в ush: cwd хранит ush (массив фикс.
-   размера), pwd печатает его, ls/cat/run резолвят относительные
-   пути от cwd. Ядро не трогать: sys_getcwd возвращает "/", это
-   корректно для VFS без per-process cwd — зафиксировать в
-   my_kernel.log как осознанное ограничение.
+6. [45 мин] libk — единый модуль src/libk/:
+   - src/libk/mod.rs — публичная API.
+   - src/libk/str.rs: strlen, strcmp, strncmp, strcpy, strncpy,
+     atoi, itoa, strcat, strnlen (без аллокации).
+   - src/libk/mem.rs: memcpy, memset, memmove, memcmp, bzero.
+   - src/libk/spinlock.rs: Spinlock<T> (на основе spin::Mutex,
+     но с явным try_lock и spin).
+   - src/libk/print.rs: print_char, print_str, print_num, print_hex
+     (аналог terminal::TERMINAL, но standalone).
 
-7. [30 мин] A3.5 — пагинация cat/ls: высоту экрана из
-   ioctl(0, TIOCGWINSZ), вывод постранично с "--More--" и
-   продолжением по Enter; при winsize<0 — без пагинации (отказ
-   неявный, не паника).
+7. [15 мин] Зафиксировать syscall ABI:
+   - Добавить в src/syscall/mod.rs документ-комментарий:
+     таблица всех номеров, соглашение о регистрах,
+     copy_from_user/to_user, errno-диапазон.
 
-8. [20 мин] A3.6 — /etc/motd в initrd: каталог /etc с одним
-   текстовым узлом, счётчик файлов в логе монтирования поправить
-   на фактический (13 в /bin + 1 в /etc).
+8. [30 мин] Выбор libc: musl vs relibc (исследование, НЕ своя прокладка).
+   - Проверить требования обеих к ядру (вектор syscall, TLS, auxv).
+   - Зафиксировать решение и список доработок ядра в plan.txt.
+   - Свою libc-прокладку не пишем (решение пользователя).
 
-9. [25 мин] Расширить STEPS в tools/probe_ush.py: run loop_a +
-   Ctrl+C, cd /bin, pwd, ls без аргумента, cat /etc/motd,
-   пагинация длинного вывода. Должно дать RESULT: OK.
+9. [20 мин] cargo check fb + no-fb, ./make_iso.sh (fb).
 
-10. [15 мин] Регресс: cargo check в fb и в no-fb (п.12), затем
-    ./make_iso.sh (fb/GUI) + probe_ush.py + probe_syscall.py.
+10. [10 мин] Обновить plan.txt (статус), дописать my_kernel.log.
 
-11. [15 мин] Обновить plan.txt (статус A3 → выполнено/остатки) и
-    дописать запись в my_kernel.log: что сделано, какие
-    ограничения приняты сознательно.
+11. [10 мин] Коммит в ветку разработка.
 
-12. [05 мин] Коммит в ветку разработка. PUSH в origin — только
-    после явного разрешения (впереди уже 5 коммитов).
-
-ИТОГО: 300 мин = 5 ч 00 мин
+ИТОГО: 285 мин = 4 ч 45 мин
 
 КРИТЕРИИ ГОТОВНОСТИ
 -------------------
-- poll(7) и wait4(WNOHANG) работают в Bochs, ошибок сборки нет.
-- Ctrl+C прерывает запущенную программу, ush остаётся живым;
-  Ctrl+D на пустой строке возвращает в kernel shell.
-- cd/pwd, пагинация и cat /etc/motd дают ожидаемый вывод.
-- probe_ush.py и probe_syscall.py → RESULT: OK.
-- plan.txt и my_kernel.log обновлены, коммит создан.
+- poweroff работает на реальном железе (ACPI RESET_REG).
+- Экран не содержит упоминаний Bochs/VirtualBox/QEMU.
+- help с постраничной пагинацией.
+- syscall обновления ядра + shell-команда update.
+- libk: str/mem/spinlock/print — собрано, проверено.
+- ABI-таблица зафиксирована в коде.
+- userspace libc: _start + 6 syscalls.
+- cargo check fb + no-fb — OK.
+- ./make_iso.sh (fb) — OK.
 
 ЕСЛИ ВРЕМЕНИ НЕ ХВАТИТ
 ----------------------
-Приоритет: п.3-4 (ядро: WNOHANG + poll) → п.5 (Ctrl+C/D) →
-п.9-11 (probe, лог, коммит). Пункты 6-8 (cd/pwd, пагинация,
-/etc/motd) переносятся в следующий day_plan.txt как A3'.
-Без закреплённого probe-шага пункт считается невыполненным.
+Приоритет: п.2-3 (poweroff + чистка вывода) → п.4-5 (paginated help + update)
+→ п.6-8 (libk + ABI + libc). Без закреплённых probe п.9 считается
+невыполненным.

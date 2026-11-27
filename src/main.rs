@@ -31,6 +31,13 @@ mod fonts;
 mod fs_initrd;
 mod ata;
 mod btrfs;
+// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): ACPI poweroff (S5).
+mod acpi;
+// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): обновление ядра.
+mod update;
+// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): libk — базовая
+// библиотека ядра (mem/str/spinlock/print).
+mod libk;
 
 use core::panic::PanicInfo;
 use crate::scheduler::{add_task};

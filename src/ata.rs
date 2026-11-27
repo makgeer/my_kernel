@@ -35,7 +35,9 @@ const REG_STATUS: u16 = 0x007;        // статус
 
 /// Команды ATA.
 const CMD_READ_SECTORS: u8 = 0x20;
+const CMD_WRITE_SECTORS: u8 = 0x30;
 const CMD_IDENTIFY: u8 = 0xEC;
+const CMD_FLUSH_CACHE: u8 = 0xE7;
 
 /// Биты статуса.
 const STATUS_BSY: u8 = 0x80;
@@ -132,36 +134,126 @@ pub fn read_sectors(lba: u32, buffer: &mut [u8]) -> bool {
     true
 }
 
-/// IDENTIFY DEVICE — проверка наличия диска на текущем канале.
-pub fn identify() -> bool {
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): запись сектора.
+///
+/// Записывает один сектор (512 байт) по LBA28. Используется модулем
+/// обновления ядра (src/update.rs) для staging-области на диске.
+///
+/// Возвращает true при успехе. После записи выполняется FLUSH CACHE,
+/// чтобы данные гарантированно ушли на носитель до перезагрузки.
+pub fn write_sector(lba: u32, buffer: &[u8; 512]) -> bool {
     if !wait_not_busy() {
         return false;
     }
 
     let b = base();
     let mut drive = Port::<u8>::new(b + REG_DRIVE);
-    unsafe { drive.write(0xA0); } // drive 0 master
-
-    for _ in 0..1000 { unsafe { core::arch::asm!("nop"); } }
-
-    let mut status = Port::<u8>::new(b + REG_STATUS);
-    let st = unsafe { status.read() };
-    if st == 0 {
-        return false;
-    }
-
+    let mut count = Port::<u8>::new(b + REG_SECTOR_COUNT);
+    let mut lo = Port::<u8>::new(b + REG_LBA_LO);
+    let mut mid = Port::<u8>::new(b + REG_LBA_MID);
+    let mut hi = Port::<u8>::new(b + REG_LBA_HI);
     let mut cmd = Port::<u8>::new(b + REG_COMMAND);
-    unsafe { cmd.write(CMD_IDENTIFY); }
+
+    // SAFETY: регистры ATA PIO доступны только из ring 0; LBA28 и
+    // количество секторов (1) укладываются в поля портов.
+    unsafe {
+        drive.write(0xE0 | ((lba >> 24) & 0x0F) as u8);
+        count.write(1);
+        lo.write((lba & 0xFF) as u8);
+        mid.write(((lba >> 8) & 0xFF) as u8);
+        hi.write(((lba >> 16) & 0xFF) as u8);
+        cmd.write(CMD_WRITE_SECTORS);
+    }
 
     if !wait_drq() {
         return false;
     }
 
     let mut data = Port::<u16>::new(b + REG_DATA);
-    for _ in 0..256 {
-        unsafe { data.read(); }
+    for i in 0..256 {
+        let word = (buffer[i * 2] as u16) | ((buffer[i * 2 + 1] as u16) << 8);
+        // SAFETY: буфер имеет длину ровно 512 байт (тип [u8; 512]),
+        // поэтому 256 слов читаются в границах массива.
+        unsafe { data.write(word); }
+    }
+
+    // FLUSH CACHE: сброс внутреннего кэша диска на носитель.
+    let mut cmd = Port::<u8>::new(b + REG_COMMAND);
+    // SAFETY: команда ATA, порт доступен из ring 0.
+    unsafe { cmd.write(CMD_FLUSH_CACHE); }
+    wait_not_busy()
+}
+
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): запись нескольких
+/// секторов подряд. Длина буфера обязана быть кратна 512; хвост
+/// отбрасывается (вызывающий сам выравнивает размер).
+pub fn write_sectors(lba: u32, buffer: &[u8]) -> bool {
+    let n = buffer.len() / 512;
+    for i in 0..n {
+        let mut sector = [0u8; 512];
+        sector.copy_from_slice(&buffer[i * 512..(i + 1) * 512]);
+        if !write_sector(lba + i as u32, &sector) {
+            return false;
+        }
     }
     true
+}
+
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): информация о диске.
+///
+/// Заполняется из IDENTIFY DEVICE: words[60..61] — общее число
+/// секторов LBA28. Нужна модулю обновления, чтобы вычислить
+/// staging-область в конце диска.
+#[derive(Clone, Copy)]
+pub struct DiskInfo {
+    pub total_sectors: u32,
+}
+
+/// IDENTIFY DEVICE с разбором размера диска.
+pub fn identify_info() -> Option<DiskInfo> {
+    if !wait_not_busy() {
+        return None;
+    }
+
+    let b = base();
+    let mut drive = Port::<u8>::new(b + REG_DRIVE);
+    // SAFETY: выбор master-устройства на текущем канале.
+    unsafe { drive.write(0xA0); }
+
+    for _ in 0..1000 { unsafe { core::arch::asm!("nop"); } }
+
+    let mut status = Port::<u8>::new(b + REG_STATUS);
+    // SAFETY: чтение статуса ATA.
+    let st = unsafe { status.read() };
+    if st == 0 {
+        return None;
+    }
+
+    let mut cmd = Port::<u8>::new(b + REG_COMMAND);
+    // SAFETY: команда IDENTIFY DEVICE.
+    unsafe { cmd.write(CMD_IDENTIFY); }
+
+    if !wait_drq() {
+        return None;
+    }
+
+    let mut data = Port::<u16>::new(b + REG_DATA);
+    let mut words = [0u16; 256];
+    for w in words.iter_mut() {
+        // SAFETY: читаем ровно 256 слов данных IDENTIFY в локальный
+        // массив; порт возвращает u16.
+        *w = unsafe { data.read() };
+    }
+    let total = (words[60] as u32) | ((words[61] as u32) << 16);
+    if total == 0 {
+        return None;
+    }
+    Some(DiskInfo { total_sectors: total })
+}
+
+/// IDENTIFY DEVICE — проверка наличия диска на текущем канале.
+pub fn identify() -> bool {
+    identify_info().is_some()
 }
 
 /// Инициализирует ATA: проверяет наличие диска.

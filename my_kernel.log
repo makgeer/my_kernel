@@ -4773,3 +4773,97 @@ TLB shootdown → тест на 2 vCPU.
    перед запуском Bochs проверять наличие замка и не удалять его,
    пока VM работает. Удаление замка — отдельное осознанное действие,
    автоматом не делаю.
+
+================================================================
+2026-11-27: POWEROFF, ЧИСТКА ВЫВОДА, KUPDATE, LIBK, ABI, MUSL
+================================================================
+
+ПРИЧИНА СЕССИИ: пользователь запустил проект на чистом железе,
+тесты отработали. Запросы: poweroff в ядро, убрать упоминания
+эмуляторов из экранного вывода, зафиксировать версию в ветке
+прототип-малинка-0.0.1, обновление ядра из shell через syscall,
+постраничный help, libk, фиксация syscall ABI, выбор libc
+(musl vs relibc, без самодельной прокладки).
+
+СДЕЛАНО:
+1. Ветка «прототип-малинка-0.0.1» создана от 06dc26f (снимок
+   состояния). Работа продолжается в «разработка».
+
+2. src/acpi.rs [НОВЫЙ]: ACPI S5 poweroff.
+   - RsdpRequest (Limine), проверка сигнатуры и контрольных сумм
+     RSDP v1 (20 байт) и v2+ (36 байт);
+   - поиск FACP в XSDT (rev>=2) или RSDT, TableReader с проверкой
+     границ каждого чтения (offset+size <= len);
+   - FADT: минимум 116 байт (ACPI 1.0), X_DSDT опционально;
+   - SLP_TYP из AML \_S5_ в DSDT (best effort, default 5);
+   - запись (SLP_TYP<<10)|SLP_EN в PM1a/PM1b_CNT_BLK;
+   - fallback: legacy порт 0x604, затем cli+hlt.
+   Команды shell: poweroff | off | shutdown, диагностика: acpi.
+
+3. Экранный вывод очищен от эмуляторов:
+   - motd: «Platform: bare metal x86_64 (ACPI poweroff supported)»
+     вместо «Verified on: Bochs/VirtualBox»;
+   - shell: «System halted. Power off or reset the machine.»,
+     arrow_test без «to debug Bochs arrows».
+   В комментариях исходников упоминания Bochs оставлены (правило 8:
+   эмулятор — Bochs; это история решений, не экранный вывод).
+
+4. Постраничный help (shell.rs): массив из 33 строк, страница
+   24 строки, «--More--», Enter/Space — далее, q/Ctrl+C — стоп.
+   Проверено в serial-логе: --More-- после 24-й строки.
+
+5. Обновление ядра (staging):
+   - src/ata.rs: write_sector/write_sectors (CMD 0x30 + FLUSH 0xE7),
+     identify_info() с total_sectors из words[60..61];
+   - src/update.rs [НОВЫЙ]: проверка ELF64/x86_64 ДО записи,
+     staging = последние 12288 секторов (6 МиБ) вторичного канала,
+     посекторная запись с добивкой нулями, UpdateError -> errno;
+   - src/syscall/update.rs [НОВЫЙ]: SYS_KUPDATE=1001 (buf, len),
+     user_range_valid + copy_from_user, 0 < len <= 6 МиБ;
+   - shell: kupdate <path> (VFS -> проверка -> staging).
+   ПРОВЕРЕНО: kupdate /bin/hello.elf -> «written to staging area»;
+   чтение btrfs.img по LBA 512000 дало байты hello.elf (MATCH).
+   ОГРАНИЧЕНИЕ (осознанное): загрузчик staging пока не читает —
+   для применения нужен шаг чтения staging Limine/вторым стадом.
+
+6. src/libk/ [НОВЫЙ]: mem (memcpy/memset/memmove/memcmp/bzero),
+   str (strlen/strnlen/strcmp/strncmp/strcpy/strncpy/strcat/
+   atoi/itoa), spinlock (Spinlock<T> с try_lock/is_locked),
+   print (print_str/line/u64/i64/hex/bool/byte/bytes).
+   Все границы проверяются, переполнения через checked_*,
+   unsafe только memmove_raw с // SAFETY.
+
+7. Syscall ABI зафиксирован в src/syscall/mod.rs: вектор int 0x80,
+   rax=номер, rdi/rsi/rdx/r10/r8/r9, возврат rax (-errno), таблица
+   всех 40+ номеров включая SYS_KUPDATE=1001.
+
+8. LIBC: самодельная прокладка удалена по решению пользователя.
+   Исследование musl vs relibc по исходникам (musl v1.2.5,
+   redox-os/relibc). РЕШЕНИЕ: портируем musl. Блокеры (в plan.txt):
+   B1 syscall-инструкция (EFER.SCE + STAR/LSTAR/FMASK) — musl
+   использует syscall, не int 0x80; B2 auxv на стеке; B3 PT_TLS +
+   arch_prctl(#158); B4 exit_group(#231); B5 set_tid_address(#218).
+   relibc отложен: третья платформа = свой src/platform + форк sc.
+
+9. ПОПУТНО ИСПРАВЛЕНО: FADT_MIN_LEN был 147 (только ACPI 6.x) —
+   Bochs отдаёт FADT 116 байт (ACPI 1.0), из-за чего poweroff
+   уходил в fallback. Теперь 116, X_DSDT опционален.
+
+ПРОВЕРЕНО (Bochs 3.1, serial-логи, правило 9):
+   - cargo check fb=0 ошибок, no-fb=0 ошибок (п.12);
+   - ./make_iso.sh (fb) — OK, boot.iso 3.9 МиБ (правило 13);
+   - probe_ush.py -> RESULT: OK (motd без эмуляторов, --More--);
+   - poweroff: «ACPI: S5 (SLP_TYP=0, PM1a=0xb004)» -> процесс
+     Bochs завершился сразу после записи в PM1 — питание выключено,
+     fallback не выполнялся;
+   - acpi: RSDP=0xffff8000000fa3f0, rev=0, FADT=0x1fff0034,
+     pm1a=0xb004, s5_slp_typ=0;
+   - help: 24 строки -> --More-- -> Enter -> остаток;
+   - kupdate /bin/hello.elf: staging на диске совпал с файлом.
+
+ОГРАНИЧЕНИЯ (осознанные):
+   - staging-образ не подхватывается загрузчиком (см. п.5);
+   - help-очистка «--More--» в serial оставляет пробелы (в терминале
+     перезапись корректна);
+   - libk пока не подключён к старым модулям (каркас для перевода
+     кода ядра на единые примитивы — следующий шаг).

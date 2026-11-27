@@ -1,8 +1,69 @@
 //! Системные вызовы Malinka — единый диспетчер.
 //!
-//! Архитектура:
-//! - `SyscallArgs` — 6 аргументов в регистрах (rdi, rsi, rdx, r10, r8, r9),
-//!   как в SysV ABI / Linux x86_64;
+//! # ABI (зафиксировано, не менять без обновления таблицы)
+//!
+//! - **Вектор**: `int 0x80`, DPL=3 (доступен из ring 3).
+//! - **Номер вызова**: `rax`.
+//! - **Аргументы**: `rdi, rsi, rdx, r10, r8, r9` (a0..a5) — как в
+//!   SysV ABI / Linux x86_64. `rcx` и `r11` не используются: `int 0x80`
+//!   их не затирает, но соглашение оставлено Linux-совместимым, чтобы
+//!   user-space код переносился без правок.
+//! - **Возврат**: `rax`; неотрицательное значение — успех,
+//!   отрицательное `-errno` — ошибка (см. `errno`).
+//! - **Память user-space**: только через `copy_from_user` /
+//!   `copy_to_user` + `user_range_valid`; прямое разыменование
+//!   user-указателей в ядре запрещено (п.12).
+//!
+//! # Таблица номеров
+//!
+//! | № | Имя | Аргументы (a0..) | Возврат |
+//! |---|-----|------------------|---------|
+//! | 0 | read | fd, buf, count | bytes / -errno |
+//! | 1 | write | fd, buf, count | bytes / -errno |
+//! | 2 | open | path, flags, mode | fd / -errno |
+//! | 3 | close | fd | 0 / -errno |
+//! | 4 | stat | path, statbuf | 0 / -errno |
+//! | 5 | fstat | fd, statbuf | 0 / -errno |
+//! | 7 | poll | fds, nfds, timeout(0) | ready / -errno |
+//! | 8 | lseek | fd, offset, whence | pos / -errno |
+//! | 9 | mmap | addr, len, prot, flags | addr / -errno |
+//! | 11 | munmap | addr, len | 0 / -errno |
+//! | 12 | brk | addr | new_brk / -errno |
+//! | 16 | ioctl | fd, req, arg | 0 / -errno |
+//! | 17 | pread64 | fd, buf, count, off | bytes / -errno |
+//! | 18 | pwrite64 | fd, buf, count, off | bytes / -errno |
+//! | 24 | yield | — | 0 |
+//! | 35 | nanosleep | req, rem | 0 / -errno |
+//! | 39 | getpid | — | pid |
+//! | 40 | ipc_send | pid, buf, len | 0 / -errno |
+//! | 41 | ipc_recv | buf, len | bytes / -errno |
+//! | 42 | irq_wait | irq | 0 / -errno |
+//! | 43 | io_in | port, width | value / -errno |
+//! | 44 | irq_claim | irq | 0 / -errno |
+//! | 57 | fork | — | -ENOSYS (не реализован) |
+//! | 59 | execve | path, argv, envp | не возвращается |
+//! | 60 | exit | code | не возвращается |
+//! | 61 | wait4 | pid, status, options | pid / 0 / -errno |
+//! | 62 | kill | pid | 0 / -errno |
+//! | 63 | uname | buf | 0 / -errno |
+//! | 78 | getdents | fd, buf, count | bytes / -errno |
+//! | 79 | getcwd | buf, size | len / -errno |
+//! | 80 | chdir | path | 0 / -errno |
+//! | 102 | getuid | — | 0 |
+//! | 104 | getgid | — | 0 |
+//! | 110 | getppid | — | ppid |
+//! | 186 | gettid | — | tid |
+//! | 201 | time | — | seconds |
+//! | 217 | getdents64 | fd, buf, count | bytes / -errno |
+//! | 228 | clock_gettime | clock, timespec | 0 / -errno |
+//! | 257 | openat | dirfd, path, flags, mode | fd / -errno |
+//! | 262 | newfstatat | dirfd, path, statbuf, flags | 0 / -errno |
+//! | 318 | getrandom | buf, len | bytes / -errno |
+//! | 1000 | spawn | path | pid / -errno (Malinka) |
+//! | 1001 | kupdate | buf, len | 0 / -errno (Malinka) |
+//!
+//! # Архитектура
+//! - `SyscallArgs` — 6 аргументов в регистрах (rdi, rsi, rdx, r10, r8, r9);
 //! - `SyscallContext` — доступ к регистрам, IRET-фрейму и возможность
 //!   заблокировать/переключить текущий процесс;
 //! - `dispatch()` — таблица номеров → обработчики;
@@ -20,6 +81,8 @@ pub mod mem;
 pub mod poll;
 pub mod proc;
 pub mod time;
+// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): обновление ядра.
+pub mod update;
 
 use crate::interrupts::SyscallRegisters;
 use crate::process_manager::WaitKind;
@@ -70,6 +133,9 @@ pub const SYS_NEWFSTATAT: u64 = 262;
 pub const SYS_GETRANDOM: u64 = 318;
 /// Собственный вызов Malinka: запуск ELF из VFS по пути.
 pub const SYS_SPAWN: u64 = 1000;
+/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): обновление ядра из буфера.
+/// Аргументы: buf_addr (user), len. Возврат: 0 или -errno.
+pub const SYS_KUPDATE: u64 = 1001;
 
 /// Аргументы системного вызова.
 #[derive(Clone, Copy)]
@@ -230,6 +296,8 @@ pub fn dispatch(ctx: &mut SyscallContext) {
             0
         }
         SYS_SPAWN => proc::sys_spawn(ctx),
+        // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): обновление ядра.
+        SYS_KUPDATE => update::sys_kupdate(ctx),
         SYS_EXECVE => proc::sys_execve(ctx),
         SYS_WAIT4 => proc::sys_wait4(ctx),
         SYS_KILL => proc::sys_kill(ctx),
