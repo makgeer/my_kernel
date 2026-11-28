@@ -34,20 +34,18 @@ const ROOT_DIR_OBJECTID: u64 = 256;
 static mut NODE_SIZE: u32 = 16384;
 
 /// Сохранённый суперблок (для logical_to_physical и поиска root tree).
-/// Код выделен бирюзовым цветом (правило .kodaruls п.6).
 static mut SUPERBLOCK: Option<SuperBlock> = None;
 
-/// Кэш chunk mappings из chunk tree (правило .kodaruls п.6).
+/// Кэш chunk mappings из chunk tree.
 /// Каждый entry: (logical_start, chunk_length, physical_start).
 const MAX_CHUNKS: usize = 64;
 static mut CHUNK_MAP: [(u64, u64, u64); MAX_CHUNKS] = [(0, 0, 0); MAX_CHUNKS];
 static mut CHUNK_MAP_COUNT: usize = 0;
 
-/// Кэш адреса FS tree root (вычисляется один раз, правило .kodaruls п.6).
+/// Кэш адреса FS tree root (вычисляется один раз).
 static mut FS_ROOT_ADDR: u64 = 0;
 
 /// Типы файловых записей в DIR_ITEM (btrfs_dir_item.type).
-/// Код выделен бирюзовым цветом (правило .kodaruls п.6).
 const DIR_TYPE_DIRECTORY: u8 = 2;
 
 /// Размер DirItem в leaf B-дерева btrfs (30 байт).
@@ -90,19 +88,19 @@ fn get_fs_root_addr() -> Option<u64> {
     Some(fs_root)
 }
 
-/// Читает u64 LE из среза по смещению (правило .kodaruls п.6).
+/// Читает u64 LE из среза по смещению.
 fn read_u64_le(buf: &[u8], offset: usize) -> Option<u64> {
     if offset + 8 > buf.len() { return None; }
     Some(u64::from_le_bytes(buf[offset..offset+8].try_into().ok()?))
 }
 
-/// Читает u16 LE из среза по смещению (правило .kodaruls п.6).
+/// Читает u16 LE из среза по смещению.
 fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
     if offset + 2 > buf.len() { return None; }
     Some(u16::from_le_bytes(buf[offset..offset+2].try_into().ok()?))
 }
 
-/// Читает u8 из среза по смещению (правило .kodaruls п.6).
+/// Читает u8 из среза по смещению.
 fn read_u8(buf: &[u8], offset: usize) -> Option<u8> {
     if offset >= buf.len() { return None; }
     Some(buf[offset])
@@ -147,7 +145,7 @@ pub fn read_superblock() -> Option<SuperBlock> {
 
     unsafe { NODE_SIZE = sb.nodesize.get(); }
 
-    // Сохраняем суперблок глобально для logical_to_physical (правило .kodaruls п.6).
+    // Сохраняем суперблок глобально для logical_to_physical.
     unsafe { SUPERBLOCK = Some(sb); }
 
     crate::println!("btrfs: superblock OK");
@@ -176,7 +174,6 @@ fn read_node(logical_addr: u64) -> Option<alloc::vec::Vec<u8>> {
 /// Нужен для чтения chunk tree: его root (chunk_root) лежит в metadata
 /// chunk, который не замаплен в system chunk array. Читаем напрямую
 /// по физическому адресу = логическому (identity для первых адресов).
-/// Код выделен бирюзовым цветом (правило .kodaruls п.6).
 fn read_node_identity(phys_addr: u64) -> Option<alloc::vec::Vec<u8>> {
     let node_size = unsafe { NODE_SIZE } as usize;
     let mut buf = alloc::vec![0u8; node_size];
@@ -193,12 +190,11 @@ fn read_node_identity(phys_addr: u64) -> Option<alloc::vec::Vec<u8>> {
 /// Читает chunk tree (корень в system chunk array, доступен по identity или
 /// через system mapping), обходит B-tree и собирает все chunk mappings.
 ///
-/// Код выделен бирюзовым цветом (правило .kodaruls п.6).
 fn init_chunk_map() {
     let sb = match unsafe { SUPERBLOCK } { Some(s) => s, None => return };
     let chunk_root = sb.chunk_root.get();
 
-    // Диагностика: выводим system chunk array (правило .kodaruls п.6).
+    // Диагностика: выводим system chunk array.
     let array = &sb.sys_chunk_array;
     let array_size = sb.sys_chunk_array_size.get() as usize;
     let key_size = core::mem::size_of::<Key>();
@@ -225,7 +221,7 @@ fn init_chunk_map() {
     // Читаем по identity (физический = логический): chunk_root и его
     // child-узлы лежат в metadata chunk, который не замаплен в system
     // chunk array. Для одиночного диска identity корректен для первых
-    // metadata-узлов (правило .kodaruls п.6).
+    // metadata-узлов.
     let mut stack = alloc::vec::Vec::new();
     stack.push(chunk_root);
 
@@ -239,7 +235,7 @@ fn init_chunk_map() {
         let item_size = core::mem::size_of::<Item>();
         let kp_size = core::mem::size_of::<KeyPointer>();
 
-        // Диагностика узла (правило .kodaruls п.6).
+        // Диагностика узла.
         crate::println!("btrfs: chunk node 0x{:x} level={} items={}",
             node_addr, level, num_items);
 
@@ -250,7 +246,7 @@ fn init_chunk_map() {
                 if item_offset + item_size > buf.len() { break; }
                 let item = unsafe { &*(buf.as_ptr().add(item_offset) as *const Item) };
 
-                // Диагностика ВСЕХ items (правило .kodaruls п.6).
+                // Диагностика ВСЕХ items.
                 // Ручное чтение полей Key для проверки смещений.
                 let obj_manual = read_u64_le(&buf, item_offset).unwrap_or(0);
                 let type_manual = read_u8(&buf, item_offset + 8).unwrap_or(0);
@@ -272,7 +268,7 @@ fn init_chunk_map() {
                 let chunk_length = chunk.length.get();
                 let physical_start = chunk.stripe.offset.get();
 
-                // Диагностика chunk (правило .kodaruls п.6).
+                // Диагностика chunk.
                 crate::println!("btrfs:   CHUNK logical=0x{:x} len=0x{:x} phys=0x{:x}",
                     logical_start, chunk_length, physical_start);
 
@@ -290,7 +286,7 @@ fn init_chunk_map() {
                 if kp_offset + kp_size > buf.len() { break; }
                 let kp = unsafe { &*(buf.as_ptr().add(kp_offset) as *const KeyPointer) };
                 let child = kp.block_pointer.get();
-                // Диагностика child (правило .kodaruls п.6).
+                // Диагностика child.
                 crate::println!("btrfs:   child 0x{:x}", child);
                 stack.push(child);
             }
@@ -311,7 +307,6 @@ fn init_chunk_map() {
 ///   2. system chunk array в суперблоке.
 /// Каждая запись: logical_start, chunk_length, physical_start.
 ///
-/// Код выделен бирюзовым цветом (правило .kodaruls п.6).
 fn logical_to_physical(logical: u64) -> Option<u64> {
     // 1. Ищем в кэше из chunk tree
     unsafe {
@@ -374,9 +369,8 @@ fn read_header(buf: &[u8]) -> Option<&Header> {
 /// в листе ищет Item с matching key (включая offset).
 /// Возвращает (item_key, data_offset, data_size, leaf_buf).
 ///
-/// Код выделен бирюзовым цветом (правило .kodaruls п.6) — добавлен
-/// параметр target_offset для точного поиска DIR_ITEM (offset = name hash)
-/// и EXTENT_DATA (offset = file offset).
+/// Добавлен параметр target_offset для точного поиска DIR_ITEM
+/// (offset = name hash) и EXTENT_DATA (offset = file offset).
 fn find_item(root_addr: u64, target_objectid: u64, target_type: u8, target_offset: u64) -> Option<(Key, usize, usize, alloc::vec::Vec<u8>)> {
     let mut addr = root_addr;
 
@@ -473,7 +467,7 @@ pub fn mount() -> bool {
     match read_superblock() {
         Some(_) => {
             // Загружаем chunk map из chunk tree — без него logical→physical
-            // для root/FS tree и данных не работает (правило .kodaruls п.6).
+            // для root/FS tree и данных не работает.
             init_chunk_map();
             crate::println!("btrfs: mounted successfully");
             true
@@ -487,7 +481,6 @@ pub fn mount() -> bool {
 
 // ============================================================================
 // Функции чтения файлов и каталогов с btrfs-диска.
-// Код выделен бирюзовым цветом (правило .kodaruls п.6).
 // ============================================================================
 
 /// Находит leaf, содержащий items с заданным (objectid, type).
@@ -646,7 +639,7 @@ pub fn read_file_by_inode(inode: u64) -> Option<alloc::vec::Vec<u8>> {
         let disk_num_bytes = read_u64_le(&leaf_buf, data_start + 9)?;
         let num_bytes = read_u64_le(&leaf_buf, data_start + 17)?;
 
-        // Диагностика extent (правило .kodaruls п.6)
+        // Диагностика extent
         crate::println!("btrfs: extent obj=0x{:x} type={} item_size={} disk_bytenr=0x{:x} disk_num_bytes={} num_bytes={}",
             obj, extent_type, item.size.get(), disk_bytenr, disk_num_bytes, num_bytes);
 

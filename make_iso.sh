@@ -72,7 +72,7 @@ cp target/x86_64-unknown-none/release/malinka iso/kernel.elf
 echo "=== Copying Limine files ==="
 cp limine-binary/limine-bios.sys iso/
 cp limine-binary/limine-bios-cd.bin iso/limine-cd.bin
-# НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): UEFI-загрузка.
+# UEFI-загрузка.
 # limine-uefi-cd.bin — FAT12-образ с EFI/BOOT/BOOTX64.EFI; он же
 # используется как El Torito EFI boot image. Limine UEFI читает
 # /limine.conf и /kernel.elf прямо с ISO9660 (проверено по строкам

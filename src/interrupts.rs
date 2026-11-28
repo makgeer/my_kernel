@@ -106,7 +106,7 @@ pub fn init_idt() {
     // Загружаем IDT
     idt.load();
 
-    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): MSR для `syscall`.
+    // MSR для `syscall`.
     init_syscall_msr();
 
     // Инициализируем PIC (ремапим на 0x20-0x2F)
@@ -482,7 +482,7 @@ unsafe extern "C" fn timer_handler_naked() -> ! {
 
 /// Состояние модификатора Shift (PS/2 set-1 make/break коды).
 /// Разделяемое с прерываниями → только атомарные fetch_or/fetch_and
-/// (правило .kodaruls п.12: без «в лоб» read-modify-write).
+/// (без «в лоб» read-modify-write).
 static SHIFT_STATE: AtomicU8 = AtomicU8::new(0);
 const SHIFT_L: u8 = 1 << 0; // 0x2A make / 0xAA break
 const SHIFT_R: u8 = 1 << 1; // 0x36 make / 0xB6 break
@@ -493,7 +493,7 @@ static EXTENDED_SCANCODE: AtomicBool = AtomicBool::new(false);
 
 /// Разбирает один скан-код PS/2 (набор set 1) в байты ввода.
 ///
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): поддержка Shift.
+/// Поддержка Shift.
 ///
 /// Записывает в `out` до 4 байт и возвращает их число; 0 означает, что
 /// коду символ не соответствует — модификатор, break-код (отпускание)
@@ -501,7 +501,7 @@ static EXTENDED_SCANCODE: AtomicBool = AtomicBool::new(false);
 ///
 /// Состояние Shift обновляется по make/break-кодам 0x2A/0xAA (левый) и
 /// 0x36/0xB6 (правый). Оно разделяется с прерываниями, поэтому доступ
-/// только атомарными `fetch_or`/`fetch_and`/`load` (правило п.12).
+/// только атомарными `fetch_or`/`fetch_and`/`load`.
 ///
 /// Функция не обращается к портам и не печатает: её вызывает и
 /// обработчик IRQ1, и `tests::test_keyboard`. Так самопроверка гоняет
@@ -797,7 +797,7 @@ unsafe extern "C" fn syscall_entry() -> ! {
 }
 
 // ---------------------------------------------------------------------------
-// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): инструкция `syscall` (MSR).
+// Инструкция `syscall` (MSR).
 //
 // musl (и mlibc с linux-ABI) делает системные вызовы инструкцией `syscall`,
 // а не `int 0x80`. Для неё нужны:
@@ -968,7 +968,7 @@ pub(crate) fn apply_process_switch(
     regs.r14 = info.r14;
     regs.r15 = info.r15;
 
-    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): база TLS (%fs).
+    // База TLS (%fs).
     // musl/mlibc держат в %fs pthread-структуру; ядро не использует %fs,
     // поэтому при возврате в ring 3 FS_BASE должен принадлежать процессу.
     // Сохраняем текущее значение в контекст текущего процесса (если

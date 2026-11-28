@@ -314,7 +314,7 @@ pub fn check_mapping_in_p4(p4_phys: u64, virt: u64) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): безопасные системные вызовы.
+// Безопасные системные вызовы.
 // ---------------------------------------------------------------------------
 
 /// Возвращает флаги записи P1 для виртуального адреса в активной P4 таблице
@@ -355,6 +355,95 @@ pub fn flags_in_p4(p4_phys: u64, virt: u64) -> Option<PageTableFlags> {
         let p1: &PageTable = &*phys_to_virt(p1_entry.addr().as_u64());
         Some(p1[p1_idx].flags())
     }
+}
+
+/// Ошибка изменения прав
+/// страницы (mprotect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectError {
+    /// Страница (или таблица на пути к ней) не замаплена.
+    NotMapped,
+    /// Страница не принадлежит user space (U/S=0) — менять права нельзя.
+    NotUser,
+    /// На пути встретилась huge page (2 МиБ/1 ГиБ): дробление не поддержано.
+    HugePage,
+}
+
+/// Меняет права 4-КиБ
+/// страницы в указанной P4 (mprotect).
+///
+/// Физический маппинг НЕ меняется: обновляются только флаги P1-записи
+/// (PRESENT/WRITABLE/NO_EXECUTE), USER_ACCESSIBLE сохраняется.
+/// `present = false` — семантика PROT_NONE: страница остаётся в таблице
+/// (адрес фрейма сохраняется), но доступ к ней вызывает #PF; повторный
+/// mprotect с PROT_READ|PROT_WRITE вернёт PRESENT.
+///
+/// Вызывающий (sys_mprotect) обязан проверить диапазон и политику W^X;
+/// здесь проверяется только принадлежность страницы user space.
+pub fn protect_page_in_p4(
+    p4_phys: u64,
+    virt: u64,
+    writable: bool,
+    executable: bool,
+    present: bool,
+) -> Result<(), ProtectError> {
+    let _lock = PAGING_LOCK.lock();
+
+    let (p4_idx, p3_idx, p2_idx, p1_idx) = virt_to_indices(virt);
+
+    // SAFETY: p4_phys — физический адрес P4 текущего процесса; HHDM
+    // даёт валидный указатель на таблицы (они всегда замаплены в ядре).
+    unsafe {
+        let p4: &mut PageTable = &mut *phys_to_virt(p4_phys);
+        let p3_entry = &mut p4[p4_idx];
+        if !p3_entry.flags().contains(PageTableFlags::PRESENT) {
+            return Err(ProtectError::NotMapped);
+        }
+        if p3_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+            return Err(ProtectError::HugePage);
+        }
+        let p3: &mut PageTable = &mut *phys_to_virt(p3_entry.addr().as_u64());
+        let p2_entry = &mut p3[p3_idx];
+        if !p2_entry.flags().contains(PageTableFlags::PRESENT) {
+            return Err(ProtectError::NotMapped);
+        }
+        if p2_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+            return Err(ProtectError::HugePage);
+        }
+        let p2: &mut PageTable = &mut *phys_to_virt(p2_entry.addr().as_u64());
+        let p1_entry = &mut p2[p2_idx];
+        if !p1_entry.flags().contains(PageTableFlags::PRESENT) {
+            return Err(ProtectError::NotMapped);
+        }
+        let p1: &mut PageTable = &mut *phys_to_virt(p1_entry.addr().as_u64());
+        let entry = &mut p1[p1_idx];
+
+        let phys = entry.addr();
+        if phys.as_u64() == 0 {
+            return Err(ProtectError::NotMapped);
+        }
+        // U/S=0 — supervisor-страница (например, VGA в user P4): не трогаем.
+        if !entry
+            .flags()
+            .contains(PageTableFlags::USER_ACCESSIBLE)
+        {
+            return Err(ProtectError::NotUser);
+        }
+
+        let mut flags = PageTableFlags::USER_ACCESSIBLE;
+        if present {
+            flags |= PageTableFlags::PRESENT;
+        }
+        if writable {
+            flags |= PageTableFlags::WRITABLE;
+        }
+        if !executable {
+            flags |= PageTableFlags::NO_EXECUTE;
+        }
+        entry.set_addr(phys, flags);
+    }
+
+    Ok(())
 }
 
 /// Мапит виртуальную страницу 4K в указанной P4 таблице (не обязательно активной).

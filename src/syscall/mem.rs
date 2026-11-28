@@ -10,7 +10,10 @@
 //! через ядро.
 
 use spin::Mutex;
+use x86_64::instructions::tlb;
+use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::page_table::PageTableFlags;
+use x86_64::VirtAddr;
 
 use crate::paging;
 use crate::pmm;
@@ -187,6 +190,79 @@ pub fn sys_mmap(ctx: &mut SyscallContext) -> i64 {
     }
 
     base as i64
+}
+
+/// mprotect(addr, len, prot).
+///
+/// Нужен musl и mlibc
+/// для RELRO (после релокаций .data.rel.ro переводится в PROT_READ).
+/// Политика W^X: PROT_WRITE|PROT_EXEC одновременно запрещены.
+///
+/// Безопасность (п.12):
+/// - addr выровнен на страницу, len и addr+len проверены на переполнение;
+/// - prot — только известные биты, неизвестные → EINVAL;
+/// - меняются только user-страницы (U/S=1) активной P4;
+/// - физический маппинг не меняется — только флаги P1;
+/// - TLB сбрасывается для каждой изменённой страницы.
+pub fn sys_mprotect(ctx: &mut SyscallContext) -> i64 {
+    const PROT_GROWSDOWN: u64 = 0x0100_0000;
+    const PROT_GROWSUP: u64 = 0x0200_0000;
+    const PROT_KNOWN: u64 =
+        PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN | PROT_GROWSUP;
+
+    let addr = ctx.args.arg(0);
+    let len_arg = ctx.args.arg(1);
+    let prot = ctx.args.arg(2);
+
+    if (prot & !PROT_KNOWN) != 0 {
+        return -errno::EINVAL;
+    }
+    if (addr & (PAGE_SIZE - 1)) != 0 {
+        return -errno::EINVAL;
+    }
+    if len_arg == 0 {
+        return 0;
+    }
+    // len с округлением вверх; checked_add ловит переполнение u64.
+    let len = match len_arg.checked_add(PAGE_SIZE - 1) {
+        Some(v) => v & !(PAGE_SIZE - 1),
+        None => return -errno::ENOMEM,
+    };
+    let last = match addr.checked_add(len - 1) {
+        Some(v) => v,
+        None => return -errno::ENOMEM,
+    };
+    // Диапазон обязан целиком лежать в user space.
+    if !crate::usercopy::addr_in_user_space(addr)
+        || !crate::usercopy::addr_in_user_space(last)
+    {
+        return -errno::EFAULT;
+    }
+
+    let writable = (prot & PROT_WRITE) != 0;
+    let executable = (prot & PROT_EXEC) != 0;
+    // W^X: страница не может быть одновременно записываемой и исполняемой.
+    if writable && executable {
+        return -errno::EINVAL;
+    }
+    // PROT_NONE (0) — снять PRESENT, сохранив адрес фрейма в PTE.
+    let present = prot != 0;
+
+    let (p4_frame, _) = Cr3::read();
+    let p4_phys = p4_frame.start_address().as_u64();
+    let pages = (len / PAGE_SIZE) as usize;
+    for i in 0..pages {
+        let page = addr + (i as u64) * PAGE_SIZE;
+        match paging::protect_page_in_p4(
+            p4_phys, page, writable, executable, present,
+        ) {
+            Ok(()) => {}
+            Err(paging::ProtectError::NotUser) => return -errno::EPERM,
+            Err(_) => return -errno::ENOMEM,
+        }
+        tlb::flush(VirtAddr::new(page));
+    }
+    0
 }
 
 /// munmap(addr, len).

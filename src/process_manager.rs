@@ -1,8 +1,6 @@
 
 //! Менеджер процессов для вытесняющего планировщика (round-robin).
 //!
-//! Это НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6).
-//!
 //! Текущий кооперативный планировщик (scheduler.rs) просто вызывает
 //! функции по очереди. Этот модуль — основа для вытесняющего:
 //! - ProcessContext: сохранённые регистры CPU для переключения контекста
@@ -40,7 +38,7 @@ pub struct NextProcessInfo {
     pub ss: u64,
     pub rflags: u64,
     pub cr3: u64,
-    /// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): база TLS (%fs).
+    /// База TLS (%fs).
     pub fs_base: u64,
 }
 
@@ -258,10 +256,10 @@ pub struct ProcessContext {
     pub rflags: u64,
     // CR3 — физический адрес P4 таблицы процесса
     pub cr3: u64,
-    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): база TLS (%fs).
+    // База TLS (%fs).
     // musl/mlibc хранят в ней pthread-структуру (arch_prctl SET_FS).
-    // Поле добавлено В КОНЕЦ: asm context_switch читает поля по
-    // смещениям до cr3 и о новом поле не знает.
+    // Поле добавлено В КОНЕЦ (смещение 0xA8): его восстанавливает
+    // и asm context_switch, и timer_schedule_rust, и apply_process_switch.
     pub fs_base: u64,
 }
 
@@ -375,6 +373,8 @@ pub struct ManagedProcess {
     pub exit_code: i64,
     /// Код завершения ещё не забран родителем.
     pub exit_pending: bool,
+    /// Адрес clear_child_tid (set_tid_address #218) — у каждого свой.
+    pub clear_child_tid: u64,
 }
 
 impl ManagedProcess {
@@ -414,6 +414,7 @@ impl ManagedProcess {
             parent_pid,
             exit_code: 0,
             exit_pending: false,
+            clear_child_tid: 0,
         }
     }
 }
@@ -1016,25 +1017,35 @@ pub fn current_slot() -> Option<usize> {
     interrupts::without_interrupts(|| PROCESS_MANAGER.lock().current)
 }
 
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): адрес clear_child_tid
-/// (set_tid_address #218). Потоков пока нет, но musl сохраняет его при
-/// старте; поле пригодится при появлении pthread.
-static mut CLEAR_CHILD_TID: u64 = 0;
-
-/// Запоминает адрес clear_child_tid для текущего процесса.
+/// Адрес clear_child_tid (set_tid_address #218) хранится в ManagedProcess,
+/// а не в глобальной
+/// static mut: у каждого процесса свой адрес (важно для будущих pthread —
+/// второй set_tid_address не перезапишет первый).
+///
+/// Linux при выходе потока пишет 0 по этому адресу и будит futex; futex
+/// пока нет, поэтому значение только сохраняется.
 pub fn set_clear_child_tid(addr: u64) {
-    interrupts::without_interrupts(|| unsafe {
-        CLEAR_CHILD_TID = addr;
+    interrupts::without_interrupts(|| {
+        let mut pm = PROCESS_MANAGER.lock();
+        if let Some(idx) = pm.current {
+            if let Some(p) = pm.processes[idx].as_mut() {
+                p.clear_child_tid = addr;
+            }
+        }
     });
 }
 
-/// Возвращает сохранённый адрес clear_child_tid.
+/// Возвращает сохранённый адрес clear_child_tid текущего процесса.
 pub fn clear_child_tid() -> u64 {
-    interrupts::without_interrupts(|| unsafe { CLEAR_CHILD_TID })
+    interrupts::without_interrupts(|| {
+        let pm = PROCESS_MANAGER.lock();
+        pm.current
+            .and_then(|idx| pm.processes[idx].as_ref().map(|p| p.clear_child_tid))
+            .unwrap_or(0)
+    })
 }
 
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): чтение/запись базы
-/// TLS (%fs) текущего процесса.
+/// Чтение/запись базы TLS (%fs) текущего процесса.
 ///
 /// arch_prctl(#158) меняет FS_BASE в MSR; чтобы значение пережило
 /// переключение контекста, оно сохраняется в ProcessContext текущего
@@ -1169,8 +1180,13 @@ pub fn has_child(parent_pid: usize, child_pid: i64) -> bool {
 }
 
 /// Будит процессы, ожидающие наступления тика (nanosleep).
-pub fn wake_sleepers(now: u64) {
-    let mut pm = PROCESS_MANAGER.lock();
+///
+/// Принимает уже захваченный PROCESS_MANAGER. Раньше лок брался здесь, а
+/// timer_schedule_rust захватывал его повторно сразу после — между
+/// двумя захватами оставалось окно, в котором IRQ мог изменить
+/// состояние. Теперь пробуждение и планирование — один критический
+/// раздел (вызывающий обязан держать лок).
+pub fn wake_sleepers(pm: &mut ProcessManager, now: u64) {
     for i in 0..MAX_PROCESSES {
         let should_wake = pm.processes[i]
             .as_ref()
@@ -1635,9 +1651,6 @@ pub extern "C" fn timer_schedule_rust(
         .fetch_add(1, core::sync::atomic::Ordering::Relaxed) as u64
         + 1;
 
-    // Будим процессы, чей nanosleep истёк.
-    wake_sleepers(now);
-
     // Реальные RSP/SS прерванного контекста.
     //
     // Таймер доставляется через IST (TIMER_IST_INDEX), поэтому CPU в long
@@ -1655,6 +1668,9 @@ pub extern "C" fn timer_schedule_rust(
 
     let mut pm = PROCESS_MANAGER.lock();
 
+    // Будим процессы, чей nanosleep истёк (в том же критическом
+    // разделе, что и планирование: без повторного lock и окна гонки).
+    wake_sleepers(&mut pm, now);
 
     // Страховка для доставки прерываний в user space: если IRQ-handler
     // не смог взять лок (был занят), ожидающий процесс будится здесь.
@@ -1742,6 +1758,20 @@ pub extern "C" fn timer_schedule_rust(
                     x86_64::registers::control::Cr3Flags::empty(),
                 );
             }
+            // %fs процесса.
+            // В idle ядро работает с fs_base=0, поэтому MSR нужно явно
+            // перевести на TLS-блок запускаемого процесса.
+            let cur_fs =
+                x86_64::registers::model_specific::FsBase::read().as_u64();
+            if ctx.fs_base != cur_fs {
+                // SAFETY: wrmsr IA32_FS_BASE доступен из ring 0; значение —
+                // виртуальный адрес TLS-блока процесса (0 — TLS не нужен).
+                unsafe {
+                    x86_64::registers::model_specific::FsBase::write(
+                        x86_64::VirtAddr::new(ctx.fs_base),
+                    );
+                }
+            }
             pm.current = Some(next_idx);
             return true;
         }
@@ -1805,6 +1835,11 @@ pub extern "C" fn timer_schedule_rust(
         proc.context.rsp = frame_rsp;
         proc.context.ss = frame_ss;
         proc.context.cr3 = proc.p4_phys;
+        // База TLS (%fs).
+        // Выше проверено, что прерывание пришло из ring 3, значит MSR
+        // IA32_FS_BASE принадлежит вытесняемому процессу — сохраняем.
+        proc.context.fs_base =
+            x86_64::registers::model_specific::FsBase::read().as_u64();
     }
 
     // Выбираем следующий процесс (round-robin)
@@ -1864,6 +1899,23 @@ pub extern "C" fn timer_schedule_rust(
         f.rflags = proc.context.rflags;
         f.rsp = proc.context.rsp;
         f.ss = proc.context.ss;
+
+        // Восстанавливаем
+        // базу TLS (%fs) следующего процесса. Без этого MSR остался бы
+        // от вытесненного процесса, и musl/mlibc после возобновления
+        // обращались бы к чужому TLS-блоку.
+        let next_fs = proc.context.fs_base;
+        let cur_fs =
+            x86_64::registers::model_specific::FsBase::read().as_u64();
+        if next_fs != cur_fs {
+            // SAFETY: wrmsr IA32_FS_BASE доступен из ring 0; значение —
+            // виртуальный адрес TLS-блока процесса (0 — TLS не нужен).
+            unsafe {
+                x86_64::registers::model_specific::FsBase::write(
+                    x86_64::VirtAddr::new(next_fs),
+                );
+            }
+        }
     }
 
     // Переключаем CR3 на P4 следующего процесса
@@ -1891,14 +1943,15 @@ pub extern "C" fn timer_schedule_rust(
 /// # Что делает
 /// 1. Загружает GPR из `next`
 /// 2. Переключает CR3 на P4 следующего процесса
-/// 3. Строит IRET-фрейм (RIP/CS/RFLAGS/RSP/SS) из `next`
-/// 4. iretq — переход в ring 3 (или ring 0 для idle-контекста)
+/// 3. Восстанавливает базу TLS IA32_FS_BASE (%fs)
+/// 4. Строит IRET-фрейм (RIP/CS/RFLAGS/RSP/SS) из `next`
+/// 5. iretq — переход в ring 3 (или ring 0 для idle-контекста)
 ///
 /// # Смещения ProcessContext (repr(C), 22 поля u64)
 ///   rax=0x00, rbx=0x08, rcx=0x10, rdx=0x18, rsi=0x20, rdi=0x28,
 ///   rbp=0x30, r8=0x38, r9=0x40, r10=0x48, r11=0x50, r12=0x58,
 ///   r13=0x60, r14=0x68, r15=0x70, rip=0x78, cs=0x80, rsp=0x88,
-///   ss=0x90, rflags=0x98, cr3=0xA0.
+///   ss=0x90, rflags=0x98, cr3=0xA0, fs_base=0xA8.
 ///
 /// # Безопасность
 /// Функция naked: не имеет пролога/эпилога компилятора. Вызывается
@@ -1911,6 +1964,15 @@ pub unsafe extern "C" fn context_switch(next: *const ProcessContext) -> ! {
         // Переключаем CR3 на P4 следующего процесса (cr3 = 0xA0)
         "mov rax, [rdi + 0xA0]",
         "mov cr3, rax",
+
+        // База TLS (%fs,
+        // fs_base = 0xA8). wrmsr IA32_FS_BASE (0xC0000100): EDX:EAX.
+        // rax/rdx/rcx ниже перезагружаются из контекста процесса.
+        "mov rax, [rdi + 0xA8]",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, 0xC0000100",
+        "wrmsr",
 
         // Загружаем GPR следующего процесса (rdi — позже, он нужен
         // как указатель на структуру)

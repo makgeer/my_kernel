@@ -1,4 +1,4 @@
-//! НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): Spinlock<T>.
+//! Spinlock<T>.
 //!
 //! Обёртка над `spin::Mutex<T>` с явным `try_lock`. В отличие от
 //! `spin::MutexGuard`, `try_lock` возвращает `Option<G>`, позволяя

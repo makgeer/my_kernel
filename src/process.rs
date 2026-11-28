@@ -23,7 +23,7 @@ pub const USER_CODE_BASE: u64 = 0x4000_0000_0000; // 0x0000400000000000
 /// Базовый виртуальный адрес для пользовательского стека.
 /// Растёт вниз от вершины.
 pub const USER_STACK_TOP: u64 = 0x4000_0001_0000; // 0x0000400000010000
-// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): 4 страницы = 16 КиБ.
+// 4 страницы = 16 КиБ.
 // Было 4*1024 (одна страница): musl укладывался, mlibc — нет
 // (#PF на второй странице стека при инициализации).
 pub const USER_STACK_SIZE: usize = 4 * 4096; // 4 страницы = 16 KB
@@ -165,7 +165,7 @@ pub fn create_process(code: &[u8], entry_offset: u64) -> Result<Process, &'stati
     })
 }
 
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): построение начального
+/// Построение начального
 /// стека процесса (argc/argv/envp/auxv).
 ///
 /// Формат — Linux x86_64 System V ABI, его читают musl (`__init_libc`)
@@ -375,7 +375,7 @@ pub fn create_elf_process(elf_bytes: &[u8]) -> Result<Process, &'static str> {
     create_elf_process_named(elf_bytes, "")
 }
 
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): вариант с именем
+/// Вариант с именем
 /// программы для argv[0]/AT_EXECFN.
 pub fn create_elf_process_named(
     elf_bytes: &[u8],
@@ -421,7 +421,7 @@ pub fn create_elf_process_named(
     // - Нижний: USER_STACK_TOP - (stack_pages+1)*4096 (не мапим)
     // При переполнении стека → #PF → можно поймать и обработать.
 
-    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): начальный стек
+    // Начальный стек
     // с argc/argv/envp/auxv — обязателен для musl и mlibc.
     // AT_PHDR указывает на таблицу program headers в адресном
     // пространстве процесса: load_bias + e_phoff.

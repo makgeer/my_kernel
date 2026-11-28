@@ -201,7 +201,6 @@ pub fn kernel_panic(msg: &str) -> ! {
         x86_64::instructions::segmentation::SS::get_reg().0,
         x86_64::instructions::segmentation::CS::get_reg().0
     );
-    // Бирюзовый цвет — новый код (правило .kodaruls п.6)
     crate::println!("\x1b[36mRecovering to kernel shell...\x1b[0m");
 
     // Переключаемся на чистый kernel стек и входим в shell.

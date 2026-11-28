@@ -1,4 +1,4 @@
-/* НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): тест musl на Malinka.
+/* Тест musl на Malinka.
  * Сборка:
  *   third_party/musl-out/bin/musl-gcc -static -O2 -o user_programs/hello_musl.elf user_programs/hello_musl.c
  */

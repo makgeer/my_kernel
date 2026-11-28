@@ -1665,4 +1665,38 @@ UEFI-машинах (Secure Boot выключен), без отдельных с
 - Если нужен один файл для CD + USB + UEFI, ставить xorriso
   (apt install xorriso) и собирать через его ветку.
 
+================================================================
+СТАТУС 2026-11-28: ЗАКРЫТЫ ДОЛГИ АУДИТА, mprotect, ЧИСТКА КОММЕНТАРИЕВ
+================================================================
+СДЕЛАНО (подробности — my_kernel.log, запись 2026-11-28):
+1. fs_base (%fs): сохраняется при вытеснении таймером, восстанавливается
+   для следующего процесса, при запуске из idle и в context_switch
+   (wrmsr по смещению 0xA8). Без этого TLS musl/mlibc ломался после
+   переключения.
+2. wake_sleepers(&mut ProcessManager, now): один критический раздел с
+   планировщиком, убрано окно гонки и повторный lock.
+3. clear_child_tid: поле ManagedProcess вместо static mut (у каждого
+   процесса свой адрес — важно для будущих pthread).
+4. mprotect (#10): paging::protect_page_in_p4 + sys_mprotect; меняются
+   только флаги P1, W^X, PROT_NONE через снятие PRESENT, TLB flush.
+   Нужен для RELRO musl/mlibc.
+5. Комментарии очищены от упоминаний правил разработки и маркеров
+   «бирюзового» цвета (33 файла); код не менялся.
+
+ПРОВЕРЕНО: cargo check fb/no-fb — 0 ошибок; libc_test на musl и mlibc —
+все маркеры OK, exit(0) x2; probe_ush — OK; syscall_insn — OK;
+poweroff (ACPI S5) — OK; ISO fb both/musl/mlibc — OK.
+
+ИЗВЕСТНЫЙ ДОЛГ / СЛЕДУЮЩИЕ ШАГИ (по day_plan 2026-11-28):
+- busybox на musl: добавить static busybox в initrd и прогнать
+  echo/ls/sh -c; по логам закрыть недостающие syscalls.
+- Сигналы: минимальные rt_sigaction/rt_sigprocmask (маска в процессе)
+  + kill→signal; нужны для SIGINT в busybox sh.
+- mmap/brk: нагрузка malloc на нескольких размерах (частично покрыто
+  libc_test: 64 Б и 256 КиБ).
+- SMAP/SMEP, KASLR, guard page kernel-стека — остаются в долге.
+- README/help: упомянуть libc_test и различия образов.
+- fs_base и mprotect подтверждены косвенно (libc_test); отдельные
+  счётчики/маркеры не добавлялись.
+
 

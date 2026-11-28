@@ -41,7 +41,7 @@ pub fn sys_exit(ctx: &mut SyscallContext) {
     ctx.exit_current(code);
 }
 
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): exit_group (#231).
+/// exit_group (#231).
 ///
 /// В текущей модели поток = процесс, поэтому завершение группы — это
 /// завершение единственного потока. Нужен musl: `exit()` вызывает
@@ -50,7 +50,7 @@ pub fn sys_exit_group(ctx: &mut SyscallContext) {
     sys_exit(ctx);
 }
 
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): set_tid_address (#218).
+/// set_tid_address (#218).
 ///
 /// musl вызывает его в __init_tp и сохраняет возвращённый tid.
 /// Адрес clear_child_tid запоминаем на будущее (потоки появятся позже).
@@ -64,7 +64,7 @@ pub fn sys_set_tid_address(ctx: &mut SyscallContext) -> i64 {
     process_manager::current_pid().unwrap_or(0) as i64
 }
 
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): arch_prctl (#158).
+/// arch_prctl (#158).
 ///
 /// musl __init_tls вызывает ARCH_SET_FS (0x1002), чтобы установить
 /// базу TLS. FS_BASE пишется в MSR и сохраняется в контексте процесса

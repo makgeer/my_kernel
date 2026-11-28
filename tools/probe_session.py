@@ -3,8 +3,7 @@
 
 Запускает Bochs с bochsrc.bxrc (display_library: nogui), подключается
 к socket-server COM1 (127.0.0.1:8888), выполняет шаги сценария по
-порядку и сохраняет весь serial-вывод в файл. Экран не затрагивается:
-это соответствует правилам 9 и 10 (.kodaruls).
+порядку и сохраняет весь serial-вывод в файл. Экран не затрагивается.
 
 Шаги (--send, повторяемый, порядок сохраняется):
   cmd:<текст>   отправить строку + Enter (команда shell)
@@ -191,7 +190,17 @@ def main():
             report.append("--- последние строки serial ---")
             report.extend(got.splitlines()[-30:])
     finally:
+        # ВАЖНО: просто close() при работающем фоновом recv() оставляет
+        # сокет в CLOSE-WAIT — серверная сторона (Bochs) висит в
+        # FIN-WAIT-2, порт 8888 остаётся занятым, и СЛЕДУЮЩИЙ запуск
+        # Bochs падает с "com1: bind() or listen() failed".
+        # Порядок обязателен: shutdown (будит recv) -> join -> close.
         reader.stop = True
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        reader.join(timeout=2)
         try:
             sock.close()
         except OSError:

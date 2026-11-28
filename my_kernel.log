@@ -4971,4 +4971,72 @@ TLB shootdown → тест на 2 vCPU.
 - Secure Boot: BOOTX64.EFI не подписан — загружаться будет только
   с выключенным Secure Boot.
 
+2026-11-28: ЗАКРЫТИЕ ДОЛГОВ ИЗ АУДИТА, mprotect, ЧИСТКА КОММЕНТАРИЕВ
+--------------------------------------------------------------------
+Приоритет сессии определён по day_plan.txt (2026-11-28) и документу
+«исправления»: сначала три пункта, влияющие на libc (fs_base,
+wake_sleepers, clear_child_tid), затем mprotect по фактическим
+требованиям RELRO, затем регресс.
+
+1. fs_base (%fs, TLS) при переключении контекста.
+   Причина: MSR IA32_FS_BASE применялся только в syscall-пути
+   (apply_process_switch). При вытеснении таймером и при запуске
+   процесса из idle MSR оставался от предыдущего процесса — musl и
+   mlibc после переключения обращались бы к чужому TLS-блоку.
+   Исправлено:
+   - timer_schedule_rust: fs_base текущего процесса сохраняется в
+     ProcessContext (прерывание только из ring 3 — MSR принадлежит
+     процессу) и восстанавливается для следующего перед iretq;
+   - idle-путь (запуск из спящего shell): FS_BASE пишется перед
+     возвратом в ring 3;
+   - context_switch (naked asm, panic_current): wrmsr IA32_FS_BASE
+     по смещению fs_base=0xA8 (rax/rdx/rcx дальше перезагружаются
+     из контекста). Смещения в комментарии обновлены.
+
+2. wake_sleepers принимает &mut ProcessManager.
+   Раньше wake_sleepers брал PROCESS_MANAGER.lock() сам, а
+   timer_schedule_rust сразу после брал его повторно: между двумя
+   захватами IRQ мог изменить состояние (окно гонки). Теперь
+   пробуждение и планирование — один критический раздел.
+
+3. clear_child_tid — поле ManagedProcess, а не static mut.
+   Глобальная переменная перезаписывалась вторым set_tid_address
+   (будущие pthread). Теперь у каждого процесса свой адрес.
+
+4. mprotect (#10) — RELRO у musl/mlibc.
+   - paging::protect_page_in_p4: меняет только флаги P1 (PRESENT/
+     WRITABLE/NO_EXECUTE), USER_ACCESSIBLE сохраняется, физический
+     маппинг не меняется; huge page и supervisor-страницы
+     отклоняются (HugePage/NotUser).
+   - sys_mprotect: addr выровнен, addr+len через checked_add,
+     неизвестные биты prot → EINVAL, W^X (WRITE|EXEC) → EINVAL,
+     PROT_NONE снимает PRESENT (адрес фрейма сохраняется в PTE),
+     TLB сбрасывается постранично.
+   - PROT_NONE выбран вместо обнуления PTE: повторный mprotect
+     возвращает страницу без потери физического фрейма.
+
+5. Чистка комментариев: удалены упоминания правил разработки и
+   маркеры «бирюзового» цвета (33 файла). Код и поведение не
+   менялись; отступы doc-комментариев восстановлены.
+
+ПРОВЕРЕНО В BOCHS (serial, tools/probe_libc.py, probe_ush.py,
+probe_session.py):
+- libc_test на musl и mlibc: printf/malloc small+big/qsort/getenv/
+  time — все маркеры OK, exit(0) x2 на каждом образе;
+- probe_ush (int 0x80): RESULT OK (help/echo/ls/run/Ctrl+C/cd/cat/
+  exit/повторный ush);
+- syscall_insn (инструкция syscall): «Hello via syscall
+  instruction!», возврат write верен, exit(0);
+- poweroff: ACPI S5, Bochs завершился;
+- cargo check fb и no-fb: 0 ошибок;
+- ISO: ./make_iso.sh (fb, both), --libc=musl, --libc=mlibc — OK.
+
+НЕ ПРОВЕРЕНО (честно):
+- фактический вызов mprotect со стороны musl/mlibc отдельным
+  маркером не подтверждён (возврат игнорируется libc); проверено
+  косвенно — libc_test проходит с включённым mprotect;
+- fs_base при вытеснении проверен косвенно (libc_test с множеством
+  printf); отдельного счётчика переключений с TLS нет;
+- busybox на musl не запускался (нет в initrd; следующий шаг).
+
 

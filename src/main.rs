@@ -42,7 +42,7 @@ use crate::tasks::{task_hello, task_counter};
 #[cfg(feature = "fb")]
 use crate::limine_fb::FRAMEBUFFER_REQUEST;
 
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): FPU/SSE для user-space.
+/// FPU/SSE для user-space.
 ///
 /// x86_64 SysV ABI требует SSE2, и статический musl использует SSE
 /// (копирование TLS, memcpy). Если CR4.OSFXSR/OSXMMEXCPT не выставлены
@@ -234,7 +234,7 @@ pub extern "C" fn _start_rust() -> ! {
         println!("Framebuffer disabled (no-fb mode, text VGA only)");
     }
     
-    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): FPU/SSE для musl.
+    // FPU/SSE для musl.
     // x86_64 SysV ABI требует SSE2; musl использует SSE-инструкции
     // (например, movq %rax,%xmm0 в __init_tls). Без CR4.OSFXSR/OSXMMEXCPT
     // и при CR0.EM=1 любая SSE-инструкция даёт #UD.

@@ -81,7 +81,7 @@ pub mod mem;
 pub mod poll;
 pub mod proc;
 pub mod time;
-// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): обновление ядра.
+// Обновление ядра.
 pub mod update;
 
 use crate::interrupts::SyscallRegisters;
@@ -98,12 +98,16 @@ pub const SYS_STAT: u64 = 4;
 pub const SYS_FSTAT: u64 = 5;
 pub const SYS_LSEEK: u64 = 8;
 pub const SYS_MMAP: u64 = 9;
+/// Смена прав страниц (RELRO у musl/mlibc).
+pub const SYS_MPROTECT: u64 = 10;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_BRK: u64 = 12;
 pub const SYS_IOCTL: u64 = 16;
 pub const SYS_POLL: u64 = 7;
 pub const SYS_PREAD64: u64 = 17;
 pub const SYS_PWRITE64: u64 = 18;
+/// writev для stdio.
+pub const SYS_WRITEV: u64 = 20;
 pub const SYS_YIELD: u64 = 24;
 pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
@@ -125,7 +129,7 @@ pub const SYS_GETUID: u64 = 102;
 pub const SYS_GETGID: u64 = 104;
 pub const SYS_GETPPID: u64 = 110;
 pub const SYS_GETTID: u64 = 186;
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): TLS и потоки (musl).
+/// TLS и потоки (musl).
 pub const SYS_ARCH_PRCTL: u64 = 158;
 pub const SYS_SET_TID_ADDRESS: u64 = 218;
 pub const SYS_EXIT_GROUP: u64 = 231;
@@ -137,7 +141,7 @@ pub const SYS_NEWFSTATAT: u64 = 262;
 pub const SYS_GETRANDOM: u64 = 318;
 /// Собственный вызов Malinka: запуск ELF из VFS по пути.
 pub const SYS_SPAWN: u64 = 1000;
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): обновление ядра из буфера.
+/// Обновление ядра из буфера.
 /// Аргументы: buf_addr (user), len. Возврат: 0 или -errno.
 pub const SYS_KUPDATE: u64 = 1001;
 
@@ -272,6 +276,8 @@ pub fn dispatch(ctx: &mut SyscallContext) {
     let result: i64 = match ctx.args.nr {
         SYS_READ => fs::sys_read(ctx),
         SYS_WRITE => fs::sys_write(ctx),
+        // writev.
+        SYS_WRITEV => fs::sys_writev(ctx),
         SYS_OPEN => fs::sys_open(ctx),
         SYS_OPENAT => fs::sys_openat(ctx),
         SYS_CLOSE => fs::sys_close(ctx),
@@ -285,13 +291,14 @@ pub fn dispatch(ctx: &mut SyscallContext) {
         SYS_PWRITE64 => fs::sys_pwrite64(ctx),
 
         SYS_MMAP => mem::sys_mmap(ctx),
+        SYS_MPROTECT => mem::sys_mprotect(ctx),
         SYS_MUNMAP => mem::sys_munmap(ctx),
         SYS_BRK => mem::sys_brk(ctx),
 
         SYS_GETPID => proc::sys_getpid(ctx),
         SYS_GETPPID => proc::sys_getppid(ctx),
         SYS_GETTID => proc::sys_gettid(ctx),
-        // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): musl-совместимость.
+        // musl-совместимость.
         SYS_ARCH_PRCTL => proc::sys_arch_prctl(ctx),
         SYS_SET_TID_ADDRESS => proc::sys_set_tid_address(ctx),
         SYS_EXIT_GROUP => {
@@ -307,7 +314,7 @@ pub fn dispatch(ctx: &mut SyscallContext) {
             0
         }
         SYS_SPAWN => proc::sys_spawn(ctx),
-        // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): обновление ядра.
+        // Обновление ядра.
         SYS_KUPDATE => update::sys_kupdate(ctx),
         SYS_EXECVE => proc::sys_execve(ctx),
         SYS_WAIT4 => proc::sys_wait4(ctx),

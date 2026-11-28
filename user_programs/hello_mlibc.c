@@ -1,4 +1,4 @@
-/* НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): тест mlibc на Malinka.
+/* Тест mlibc на Malinka.
  * Сборка (mlibc linux sysdeps, статически, без PIE):
  *   gcc -nostdinc -isystem third_party/mlibc-out/include -O2 \
  *       -static -no-pie -nostartfiles \

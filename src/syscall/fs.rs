@@ -295,12 +295,10 @@ pub fn sys_read(ctx: &mut SyscallContext) -> i64 {
     }
 }
 
-/// write(fd, buf, count).
-pub fn sys_write(ctx: &mut SyscallContext) -> i64 {
-    let fd_num = ctx.args.arg(0) as usize;
-    let buf_addr = ctx.args.arg(1);
-    let count = (ctx.args.arg(2) as usize).min(4096);
-
+/// Запись буфера,
+/// уже скопированного из user space. Общая часть write и writev.
+fn write_kernel_buf(fd_num: usize, kbuf: &[u8]) -> i64 {
+    let count = kbuf.len();
     if count == 0 {
         return 0;
     }
@@ -311,14 +309,9 @@ pub fn sys_write(ctx: &mut SyscallContext) -> i64 {
         None => return -errno::EBADF,
     };
 
-    let mut kbuf = [0u8; 4096];
-    if !copy_from_user(kbuf.as_mut_ptr(), buf_addr, count) {
-        return -errno::EFAULT;
-    }
-
     match entry.kind {
         FdKind::ConsoleOut => {
-            console::write(&kbuf[..count]);
+            console::write(kbuf);
             count as i64
         }
         FdKind::Vfs => {
@@ -337,7 +330,7 @@ pub fn sys_write(ctx: &mut SyscallContext) -> i64 {
                 if end > f.data.len() {
                     f.data.resize(end, 0);
                 }
-                f.data[start..end].copy_from_slice(&kbuf[..count]);
+                f.data[start..end].copy_from_slice(kbuf);
                 count as i64
             });
             match res {
@@ -357,6 +350,111 @@ pub fn sys_write(ctx: &mut SyscallContext) -> i64 {
         FdKind::ConsoleIn => -errno::EBADF,
         FdKind::Free => -errno::EBADF,
     }
+}
+
+/// write(fd, buf, count).
+pub fn sys_write(ctx: &mut SyscallContext) -> i64 {
+    let fd_num = ctx.args.arg(0) as usize;
+    let buf_addr = ctx.args.arg(1);
+    let count = (ctx.args.arg(2) as usize).min(4096);
+
+    if count == 0 {
+        return 0;
+    }
+
+    let mut kbuf = [0u8; 4096];
+    if !copy_from_user(kbuf.as_mut_ptr(), buf_addr, count) {
+        return -errno::EFAULT;
+    }
+
+    write_kernel_buf(fd_num, &kbuf[..count])
+}
+
+/// writev (#20).
+///
+/// Нужен musl и mlibc: stdio собирает вывод из нескольких кусков
+/// (буфер + строка) и пишет одним writev. Без него printf молча
+/// ничего не выводил (-ENOSYS), хотя программа завершалась кодом 0.
+///
+/// Безопасность (п.12):
+/// - массив iovec проверяется целиком ДО чтения (checked_mul);
+/// - каждый iov_base/iov_len проверяется user_range_valid;
+/// - суммарный объём за вызов ограничен 1 МиБ;
+/// - данные копируются кусками по 4 КиБ через copy_from_user.
+pub fn sys_writev(ctx: &mut SyscallContext) -> i64 {
+    /// Максимум элементов iovec (Linux IOV_MAX).
+    const IOV_MAX: usize = 1024;
+    /// Максимум байт на один writev.
+    const WRITEV_MAX: usize = 1 << 20;
+    /// Размер элемента struct iovec: { void *base; size_t len; }.
+    const IOV_SIZE: usize = 16;
+
+    let fd_num = ctx.args.arg(0) as usize;
+    let iov_addr = ctx.args.arg(1);
+    let iovcnt = ctx.args.arg(2) as usize;
+
+    if iovcnt == 0 {
+        return 0;
+    }
+    if iovcnt > IOV_MAX {
+        return -errno::EINVAL;
+    }
+    let table_len = match iovcnt.checked_mul(IOV_SIZE) {
+        Some(v) => v,
+        None => return -errno::EINVAL,
+    };
+    if !user_range_valid(iov_addr, table_len, false) {
+        return -errno::EFAULT;
+    }
+
+    let mut total: usize = 0;
+    let mut kbuf = [0u8; 4096];
+
+    for i in 0..iovcnt {
+        let mut raw = [0u8; IOV_SIZE];
+        let off = match (i as u64).checked_mul(IOV_SIZE as u64) {
+            Some(v) => v,
+            None => return -errno::EINVAL,
+        };
+        if !copy_from_user(raw.as_mut_ptr(), iov_addr + off, IOV_SIZE) {
+            return -errno::EFAULT;
+        }
+        let base = u64::from_le_bytes(match raw[0..8].try_into() {
+            Ok(b) => b,
+            Err(_) => return -errno::EFAULT,
+        });
+        let len = u64::from_le_bytes(match raw[8..16].try_into() {
+            Ok(b) => b,
+            Err(_) => return -errno::EFAULT,
+        }) as usize;
+        if len == 0 {
+            continue;
+        }
+        if !user_range_valid(base, len, false) {
+            return -errno::EFAULT;
+        }
+        match total.checked_add(len) {
+            Some(v) if v <= WRITEV_MAX => total = v,
+            _ => return -errno::EINVAL,
+        }
+
+        // Копируем кусками: kbuf ограничен 4 КиБ.
+        let mut done: usize = 0;
+        while done < len {
+            let chunk = (len - done).min(kbuf.len());
+            if !copy_from_user(kbuf.as_mut_ptr(), base + done as u64, chunk) {
+                return -errno::EFAULT;
+            }
+            let r = write_kernel_buf(fd_num, &kbuf[..chunk]);
+            if r < 0 {
+                // Частичная запись: вернуть сколько уже записано.
+                return if done > 0 { done as i64 } else { r };
+            }
+            done += chunk;
+        }
+    }
+
+    total as i64
 }
 
 fn entry_is_writable(entry: &FdEntry) -> bool {

@@ -3,7 +3,6 @@ use crate::print;
 use crate::println;
 
 /// История команд — кольцевой буфер последних 25 команд.
-/// Код выделен бирюзовым цветом (правило .kodaruls п.6).
 const HISTORY_MAX: usize = 25;
 const CMD_LEN: usize = 64;
 static mut HISTORY: [[u8; CMD_LEN]; HISTORY_MAX] = [[0u8; CMD_LEN]; HISTORY_MAX];
@@ -147,8 +146,7 @@ fn read_key() -> Result<char, SpecialKey> {
 /// Поддерживает Backspace и историю команд (стрелки вверх/вниз).
 /// Эхо печатается ВСЕГДА (и для serial, и для PS/2).
 ///
-/// Код выделен бирюзовым цветом (правило .kodaruls п.6) — добавлена
-/// история команд с навигацией по стрелкам.
+/// Добавлена история команд с навигацией по стрелкам.
 pub fn read_line() -> [u8; 64] {
     let mut input_buf = [0u8; 64];
     let mut pos = 0;
@@ -310,7 +308,6 @@ pub fn read_line() -> [u8; 64] {
 /// Возвращает индекс в массиве HISTORY для смещения hist_idx от начала.
 /// hist_idx=0 → самая свежая команда, hist_idx=COUNT-1 → самая старая.
 ///
-/// Код выделен бирюзовым цветом (правило .kodaruls п.6).
 ///
 /// ИСПРАВЛЕНИЕ: при hist_idx=0 нужно получить самый свежий слот,
 /// который всегда = (HISTORY_HEAD - 1) % HISTORY_MAX.
@@ -347,7 +344,7 @@ pub fn shell() {
 
         match cmd {
             "help" => {
-                // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): постраничный
+                // Постраничный
                 // вывод справки. Высота экрана — 25 строк (terminal.rs);
                 // страница — 24 строки, "--More--" не съедает последнюю.
                 const PAGE_ROWS: usize = 24;
@@ -446,12 +443,12 @@ pub fn shell() {
                     }
                 }
             }
-            // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): диагностика
+            // Диагностика
             // ACPI — RSDP, RSDT/XSDT, FADT, SLP_TYP. Только чтение.
             "acpi" => {
                 crate::acpi::debug_dump();
             }
-            // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): выключение
+            // Выключение
             // питания через ACPI S5 (src/acpi.rs). В отличие от reboot
             // (сброс), poweroff переводит платформу в soft-off.
             "poweroff" | "off" | "shutdown" => {
@@ -987,7 +984,7 @@ pub fn shell() {
                 }
             }
             "run_multi" => {
-                // Тест вытесняющего планировщика (правило .kodaruls п.12):
+                // Тест вытесняющего планировщика:
                 // запускает 2 процесса через src/tests.rs::test_scheduler().
                 // Ожидаемый вывод: чередование "A" и "B", затем возврат в shell.
                 crate::tests::test_scheduler();
@@ -1000,7 +997,7 @@ pub fn shell() {
                 crate::tests::test_ipc();
                 // test_ipc не возвращается (run_process noreturn).
             }
-            // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): self-test Shift.
+            // self-test Shift.
             "test_keyboard" => {
                 // Разбор PS/2-скан-кодов (Shift, стрелки, break-коды) —
                 // через ту же decode_scancode, что вызывает IRQ1.
@@ -1156,7 +1153,6 @@ pub fn shell() {
                 } else if cmd == "btrfs" {
                     // btrfs — статус btrfs-диска (ATA secondary, 0x170).
                     // Перечитывает суперблок и выводит информацию о ФС.
-                    // Код выделен бирюзовым цветом (правило .kodaruls п.6).
                     crate::ata::select_channel(0x170); // secondary
                     match crate::btrfs::read_superblock() {
                         Some(sb) => {
@@ -1173,7 +1169,6 @@ pub fn shell() {
                     }
                 } else if cmd == "btrfs-ls" || cmd.starts_with("btrfs-ls ") {
                     // btrfs-ls [path] — список файлов в каталоге btrfs-диска.
-                    // Код выделен бирюзовым цветом (правило .kodaruls п.6).
                     let path = if cmd.len() > 9 { cmd[9..].trim() } else { "/" };
                     crate::ata::select_channel(0x170);
                     match crate::btrfs::list_dir(path) {
@@ -1190,8 +1185,7 @@ pub fn shell() {
                         }
                     }
                 } else if cmd == "kupdate" || cmd.starts_with("kupdate ") {
-                    // НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6):
-                    // обновление ядра. Образ читается из VFS (initrd),
+                    // Обновление ядра. Образ читается из VFS (initrd),
                     // проверяется как ELF64 x86_64 и пишется в
                     // staging-область на диске (src/update.rs).
                     let path = if cmd.len() > 8 { cmd[8..].trim() } else { "" };
@@ -1210,7 +1204,6 @@ pub fn shell() {
                     }
                 } else if cmd.starts_with("btrfs-cat ") {
                     // btrfs-cat <path> — вывод содержимого файла с btrfs-диска.
-                    // Код выделен бирюзовым цветом (правило .kodaruls п.6).
                     let path = cmd[10..].trim();
                     crate::ata::select_channel(0x170);
                     match crate::btrfs::read_file(path) {

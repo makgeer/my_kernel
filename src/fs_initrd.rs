@@ -20,18 +20,25 @@ static SYSINFO: &[u8] = include_bytes!("../user_programs/sysinfo.elf");
 static KEYBOARDD: &[u8] = include_bytes!("../user_programs/keyboardd.elf");
 static SERIALD: &[u8] = include_bytes!("../user_programs/seriald.elf");
 static SYSCALL_FULL: &[u8] = include_bytes!("../user_programs/syscall_full.elf");
-// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): тест инструкции syscall.
+// Тест инструкции syscall.
 static SYSCALL_INSN: &[u8] = include_bytes!("../user_programs/syscall_insn.elf");
-// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): статические бинарники
+// Статические бинарники
 // musl и mlibc. Каждый включается своей фичей cargo: так собираются
 // отдельные образы (boot-musl.iso / boot-mlibc.iso) без лишнего кода.
 #[cfg(feature = "libc-musl")]
 static HELLO_MUSL: &[u8] = include_bytes!("../user_programs/hello_musl.elf");
 #[cfg(feature = "libc-mlibc")]
 static HELLO_MLIBC: &[u8] = include_bytes!("../user_programs/hello_mlibc.elf");
+// Нагрузочный тест libc.
+#[cfg(feature = "libc-musl")]
+static LIBC_TEST_MUSL: &[u8] =
+    include_bytes!("../user_programs/libc_test_musl.elf");
+#[cfg(feature = "libc-mlibc")]
+static LIBC_TEST_MLIBC: &[u8] =
+    include_bytes!("../user_programs/libc_test_mlibc.elf");
 static USH: &[u8] = include_bytes!("../user_programs/ush.elf");
 
-/// НОВЫЙ КОД (бирюзовый, правило .kodaruls п.6): содержимое /etc/motd.
+/// Содержимое /etc/motd.
 ///
 /// Текст /etc/motd — информационный баннер системы.
 ///
@@ -86,6 +93,16 @@ fn create_bin_dir() -> FsNode {
     bin.add_child(Box::new(FsNode::file("hello_musl.elf", HELLO_MUSL)));
     #[cfg(feature = "libc-mlibc")]
     bin.add_child(Box::new(FsNode::file("hello_mlibc.elf", HELLO_MLIBC)));
+    #[cfg(feature = "libc-musl")]
+    bin.add_child(Box::new(FsNode::file(
+        "libc_test_musl.elf",
+        LIBC_TEST_MUSL,
+    )));
+    #[cfg(feature = "libc-mlibc")]
+    bin.add_child(Box::new(FsNode::file(
+        "libc_test_mlibc.elf",
+        LIBC_TEST_MLIBC,
+    )));
     bin.add_child(Box::new(FsNode::file("ush.elf", USH)));
     bin
 }
