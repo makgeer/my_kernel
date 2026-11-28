@@ -30,6 +30,8 @@ build_init.sh
 iso/kernel.elf
 # Гибридный ISO: копия UEFI-образа Limine (копируется из limine-binary)
 iso/limine-uefi-cd.bin
+# ESP для UEFI-загрузки (собирается tools/make_efi_img.sh при make_iso.sh)
+iso/efi.img
 # Образы отдельных libc (артефакты ./make_iso.sh --libc=...)
 /boot-musl.iso
 /boot-mlibc.iso

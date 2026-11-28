@@ -1699,4 +1699,36 @@ poweroff (ACPI S5) — OK; ISO fb both/musl/mlibc — OK.
 - fs_base и mprotect подтверждены косвенно (libc_test); отдельные
   счётчики/маркеры не добавлялись.
 
+================================================================
+СТАТУС 2026-11-28 (продолжение): UEFI ESP + КАРТА ISSUES
+================================================================
+UEFI:
+- причина: UEFI-запись El Torito имела sector count 24 (12 КиБ)
+  вместо 3 МиБ, а limine.conf/kernel.elf лежали только в ISO9660
+  (Limine UEFI стартует с FAT);
+- сделано: tools/make_efi_img.sh собирает ESP 16 МиБ с
+  EFI/BOOT/BOOTX64.EFI + limine.conf + kernel.elf; make_iso.sh
+  указывает UEFI-запись на efi.img и задаёт полный размер;
+- BIOS-загрузка проверена в Bochs; UEFI — НЕ проверена (Bochs без
+  UEFI), нужна реальная машина/флешка.
+
+ISSUES (tools/issues/*.md, 18 шт.; tools/create_issues.py):
+- критичные: user #PF роняет ядро; mmap/munmap/brk без проверки
+  user-диапазона (порча shared kernel-таблиц); usercopy TOCTOU;
+  FPU/SSE без сохранения; kill не будит wait4;
+- средние: VGA в user P4, guard page kernel-стека, утечка таблиц
+  страниц, mprotect PROT_NONE + munmap, kupdate без хэша, btrfs
+  static mut/границы, UEFI-проверка;
+- низкие: IRQ_PENDING, NextProcessInfo, дублирование syscall-asm,
+  SMAP/SMEP/KASLR, CI, синхронизация документации.
+- Автоматически НЕ созданы: нет gh и токена. Пути: (а) PAT +
+  `GH_TOKEN=... python3 tools/create_issues.py`; (б) вручную через
+  GitHub-клиент VS Code по текстам файлов.
+
+СЛЕДУЮЩИЕ ШАГИ (приоритет):
+1. Issues 01–05 (стабильность/безопасность) — по одной, с тестами.
+2. busybox в initrd + прогон echo/ls/sh.
+3. Сигналы (SIGINT) для busybox sh.
+4. UEFI: проверка на реальной машине (issue 16).
+
 

@@ -295,8 +295,7 @@ pub fn sys_read(ctx: &mut SyscallContext) -> i64 {
     }
 }
 
-/// Запись буфера,
-/// уже скопированного из user space. Общая часть write и writev.
+/// Общая часть write и writev.
 fn write_kernel_buf(fd_num: usize, kbuf: &[u8]) -> i64 {
     let count = kbuf.len();
     if count == 0 {
@@ -370,8 +369,7 @@ pub fn sys_write(ctx: &mut SyscallContext) -> i64 {
     write_kernel_buf(fd_num, &kbuf[..count])
 }
 
-/// writev (#20).
-///
+
 /// Нужен musl и mlibc: stdio собирает вывод из нескольких кусков
 /// (буфер + строка) и пишет одним writev. Без него printf молча
 /// ничего не выводил (-ENOSYS), хотя программа завершалась кодом 0.

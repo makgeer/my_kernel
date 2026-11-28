@@ -72,12 +72,25 @@ cp target/x86_64-unknown-none/release/malinka iso/kernel.elf
 echo "=== Copying Limine files ==="
 cp limine-binary/limine-bios.sys iso/
 cp limine-binary/limine-bios-cd.bin iso/limine-cd.bin
-# UEFI-загрузка.
-# limine-uefi-cd.bin — FAT12-образ с EFI/BOOT/BOOTX64.EFI; он же
-# используется как El Torito EFI boot image. Limine UEFI читает
-# /limine.conf и /kernel.elf прямо с ISO9660 (проверено по строкам
-# BOOTX64.EFI: есть драйвер ISO9660 и поиск /limine.conf).
-cp limine-binary/limine-uefi-cd.bin iso/
+
+# UEFI-загрузка: собираем собственный ESP (FAT) с BOOTX64.EFI,
+# limine.conf и kernel.elf внутри. Готовый limine-uefi-cd.bin
+# содержит только EFI/BOOT/BOOTX64.EFI; Limine UEFI стартует с него,
+# и boot():/kernel.elf указывает на FAT, где ядра нет — загрузка
+# обрывается. Своё ядро и конфиг внутри ESP убирают эту зависимость
+# от ISO9660. BIOS по-прежнему читает limine.conf/kernel.elf с ISO.
+echo "=== Building EFI System Partition image ==="
+# Готовый limine-uefi-cd.bin больше не используется: ESP собирается
+# локально (tools/make_efi_img.sh). Удаляем, чтобы не тащить 3 МиБ
+# устаревшего файла в новый ISO.
+rm -f iso/limine-uefi-cd.bin
+EFI_IMG="iso/efi.img"
+EFI_SIZE_MB=16
+tools/make_efi_img.sh "$EFI_IMG" "$EFI_SIZE_MB"
+# Полный размер ESP в 512-байтовых секторах — для поля El Torito
+# sector count (genisoimage по умолчанию ставит 4/24 сектора, и
+# прошивка получает обрезанный FAT).
+EFI_LOAD_SECTORS=$((EFI_SIZE_MB * 1024 * 1024 / 512))
 
 echo "=== Creating ISO ==="
 # xorriso предпочтителен, но его может не быть в системе —
@@ -89,25 +102,34 @@ echo "=== Creating ISO ==="
 # ни kernel.elf — загрузка останавливается молча.
 #
 # ДВЕ ЗАПИСИ EL TORITO (мультизагрузка одним образом):
-#   1) BIOS  — limine-cd.bin + limine-bios.sys;
-#   2) UEFI  — limine-uefi-cd.bin (FAT с EFI/BOOT/BOOTX64.EFI).
-# BIOS грузится на старых машинах, UEFI — на новых с Secure Boot off.
+#   1) BIOS  — limine-cd.bin + limine-bios.sys (читает ISO9660);
+#   2) UEFI  — efi.img (FAT с EFI/BOOT/BOOTX64.EFI, limine.conf,
+#              kernel.elf).
+# Прошивка сама выбирает запись по режиму: BIOS → первая, UEFI →
+# вторая (platform 0xEF). Secure Boot должен быть выключен:
+# BOOTX64.EFI не подписан.
+#
+# efi.img остаётся в ISO9660: genisoimage ищет boot image в исходном
+# каталоге и без этого файла сборка падает. Один и тот же экстент
+# используется и как файл, и как El Torito boot image.
 if command -v xorriso >/dev/null 2>&1; then
     xorriso -as mkisofs -R -J -b limine-cd.bin \
         -no-emul-boot -boot-load-size 4 -boot-info-table \
-        --efi-boot limine-uefi-cd.bin \
-        -efi-boot-part --efi-boot-image --protective-msdos-label \
+        --efi-boot efi.img -efi-boot-part --efi-boot-image \
+        --protective-msdos-label \
         iso -o "$ISO_NAME"
 elif command -v genisoimage >/dev/null 2>&1; then
     # ВАЖНО: genisoimage требует -o ДО пути к каталогу.
     genisoimage -R -J -b limine-cd.bin \
         -no-emul-boot -boot-load-size 4 -boot-info-table \
-        -eltorito-alt-boot -e limine-uefi-cd.bin -no-emul-boot \
+        -eltorito-alt-boot -e efi.img -no-emul-boot \
+        -boot-load-size "$EFI_LOAD_SECTORS" \
         -o "$ISO_NAME" iso
 elif command -v mkisofs >/dev/null 2>&1; then
     mkisofs -R -J -b limine-cd.bin \
         -no-emul-boot -boot-load-size 4 -boot-info-table \
-        -eltorito-alt-boot -e limine-uefi-cd.bin -no-emul-boot \
+        -eltorito-alt-boot -e efi.img -no-emul-boot \
+        -boot-load-size "$EFI_LOAD_SECTORS" \
         -o "$ISO_NAME" iso
 else
     echo "ERROR: нужен xorriso, genisoimage или mkisofs"

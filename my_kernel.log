@@ -5039,4 +5039,61 @@ probe_session.py):
   printf); отдельного счётчика переключений с TLS нет;
 - busybox на musl не запускался (нет в initrd; следующий шаг).
 
+2026-11-28 (продолжение): UEFI-ЗАГРУЗКА (ESP) И ISSUES
+-----------------------------------------------------
+ЗАДАЧА 1: UEFI-загрузка не работала.
+
+Диагностика (только файлы/скрипты, правило 9):
+- boot catalog: две записи El Torito — BIOS (LBA 33) и UEFI
+  (platform 0xEF, LBA 45). Формально мультизагрузка была;
+- НО: у UEFI-записи sector count = 24 (12 КиБ) при образе 3 МиБ —
+  genisoimage не указал полный размер, прошивка могла получить
+  обрезанный FAT;
+- готовый limine-uefi-cd.bin содержит только EFI/BOOT/BOOTX64.EFI
+  (проверено mdir). limine.conf и kernel.elf лежат только в
+  ISO9660, а Limine UEFI стартует с FAT: boot():/kernel.elf
+  указывает на FAT без ядра → загрузка обрывается.
+
+НОВЫЙ КОД:
+- tools/make_efi_img.sh — собирает ESP (FAT, 16 МиБ) через mtools:
+  EFI/BOOT/BOOTX64.EFI + limine.conf + kernel.elf. UEFI читает
+  конфиг и ядро со своего тома, зависимость от ISO9660 убрана.
+- make_iso.sh — UEFI-запись указывает на efi.img; для genisoimage/
+  mkisofs добавлен -boot-load-size <полный размер ESP в 512-б.
+  секторах> (32768); устаревший limine-uefi-cd.bin удаляется из iso/.
+- BIOS-ветка не менялась (limine-cd.bin + limine-bios.sys).
+
+ПРОВЕРЕНО (статически + Bochs BIOS):
+- boot catalog: BIOS LBA 8225 (4 сектора), UEFI LBA 33
+  (32768 секторов = 16 МиБ);
+- efi.img: mdir показывает /EFI/BOOT/BOOTX64.EFI, /limine.conf,
+  /kernel.elf;
+- BIOS-загрузка boot.iso в Bochs: shell, hello_musl (exit 0),
+  poweroff (ACPI S5) — OK.
+
+НЕ ПРОВЕРЕНО: фактическая UEFI-загрузка — Bochs 3.1 не поддерживает
+UEFI; нужна реальная машина/флешка (issue #16). Secure Boot должен
+быть выключен (BOOTX64.EFI не подписан).
+
+ЗАДАЧА 2: тонкие места кода → issues.
+
+- tools/issues/*.md — 18 issue-черновиков с frontmatter
+  (title, labels) и пояснениями: где, почему, последствия, решение.
+  Критичные: #PF из ring 3 роняет ядро (01); mmap/munmap/brk без
+  проверки user-диапазона — порча shared kernel-таблиц (02);
+  usercopy TOCTOU (03); FPU/SSE не сохраняется (04); kill не будит
+  wait4 (05). Остальные: VGA в user P4, guard page kernel-стека,
+  утечка таблиц страниц, mprotect PROT_NONE + munmap, kupdate без
+  хэша, btrfs static mut/границы, IRQ_PENDING, NextProcessInfo,
+  дублирование syscall-asm, SMAP/SMEP/KASLR, UEFI-проверка, CI,
+  синхронизация документации.
+- tools/create_issues.py — создание через GitHub API (идемпотентно,
+  по заголовку; токен из GH_TOKEN/GITHUB_TOKEN, не печатается;
+  --dry-run). gh CLI в системе отсутствует, токена в окружении нет —
+  issues НЕ созданы автоматически; два пути: PAT + скрипт либо
+  ручное создание через GitHub-клиент VS Code по текстам файлов.
+
+ПРОВЕРЕНО: python3 -m py_compile, --dry-run (18 issues, repo
+makgeer/my_kernel); cargo check fb/no-fb — 0 ошибок.
+
 
