@@ -5096,4 +5096,24 @@ UEFI; нужна реальная машина/флешка (issue #16). Secure 
 ПРОВЕРЕНО: python3 -m py_compile, --dry-run (18 issues, repo
 makgeer/my_kernel); cargo check fb/no-fb — 0 ошибок.
 
+2026-11-28 (позже): create_issues.py — ОШИБКА КОДИРОВКИ
+-------------------------------------------------------
+Симптом: UnicodeEncodeError: 'latin-1' codec can't encode characters
+in position 11-13 (кириллица в заголовке issue).
+
+Причина: не API и не токен. Консоль/pipe с кодировкой latin-1 или
+ascii (LC_ALL=C, PYTHONIOENCODING) — print() заголовков issues
+падал на stdout (stderr не падал: у него errors=backslashreplace).
+Тело запроса уже было ASCII (json.dumps по умолчанию
+ensure_ascii=True), HTTP-слой не при чём.
+
+Исправлено (tools/create_issues.py):
+- sys.stdout/stderr.reconfigure(encoding="utf-8", errors="replace")
+  до первого вывода;
+- json.dumps(..., ensure_ascii=True) и .encode("utf-8") явно.
+Проверено: LC_ALL=C PYTHONIOENCODING=ascii --dry-run — 18 issues,
+кириллица выводится; HTTP-путь с фиктивным токеном — корректный
+401 без падения кодировки.
+Коммит: b096957.
+
 
