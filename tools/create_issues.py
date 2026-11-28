@@ -27,6 +27,15 @@ import sys
 import urllib.error
 import urllib.request
 
+# Заголовки issues — на русском. Если stdout терминала в latin-1/ascii
+# (LC_ALL=C, pipe, чужой PYTHONIOENCODING), print() падает с
+# UnicodeEncodeError. Переводим оба потока в UTF-8 до первого вывода.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ISSUES_DIR = ROOT / "tools" / "issues"
 
@@ -76,7 +85,13 @@ def parse_issue(path: pathlib.Path) -> tuple[str, list[str], str] | None:
 
 
 def api(method: str, url: str, token: str, payload: dict | None = None):
-    data = json.dumps(payload).encode() if payload is not None else None
+    # ensure_ascii=True: тело остаётся ASCII (\uXXXX), поэтому ни один
+    # слой (HTTP-заголовки, http.client) не сможет упасть на latin-1.
+    data = (
+        json.dumps(payload, ensure_ascii=True).encode("utf-8")
+        if payload is not None
+        else None
+    )
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Authorization", f"Bearer {token}")
     req.add_header("Accept", "application/vnd.github+json")
